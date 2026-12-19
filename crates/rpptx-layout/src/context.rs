@@ -1052,14 +1052,16 @@ impl<'a> ResolveCtx<'a> {
                         (ResolvedContent::None, Some("SmartArt"), true)
                     }
                     GraphicDataPayload::Ole { preview, .. } => {
-                        if let Some(image) = resolve_ole_preview(
+                        if let Some((image, label)) = resolve_ole_preview(
                             preview.as_deref(),
                             source,
                             media,
                             self.media_failures,
                         ) {
                             diagnostics.push(Diagnostic {
-                                message: "OLE object rendered as a static PNG preview. Embedded OLE interactivity is not rendered".to_owned(),
+                                message: format!(
+                                    "OLE object rendered as a static {label} preview. Embedded OLE interactivity is not rendered"
+                                ),
                             });
                             (
                                 ResolvedContent::Image(image),
@@ -1759,17 +1761,26 @@ fn resolve_ole_preview(
     source: FlattenedSource,
     media: Option<&ScopedMediaIds>,
     failures: Option<&ScopedMediaFailures>,
-) -> Option<ResolvedImage> {
+) -> Option<(ResolvedImage, &'static str)> {
     let fill = preview?.blip_fill.as_ref()?;
     let relationship_id = fill.blip.as_ref()?.embed.as_deref()?;
     let media = media?;
-    if !media
-        .content_type(source, relationship_id)
-        .is_some_and(|content_type| content_type.eq_ignore_ascii_case("image/png"))
+    let content_type = media.content_type(source, relationship_id)?;
+    let label = if content_type.eq_ignore_ascii_case("image/png") {
+        "PNG"
+    } else if content_type.eq_ignore_ascii_case("image/jpeg")
+        || content_type.eq_ignore_ascii_case("image/jpg")
     {
+        "JPEG"
+    } else if content_type.eq_ignore_ascii_case("image/emf")
+        || content_type.eq_ignore_ascii_case("image/x-emf")
+    {
+        "EMF"
+    } else {
         return None;
-    }
-    resolve_image_fill(fill, source, Some(media), failures, "picture").ok()
+    };
+    let image = resolve_image_fill(fill, source, Some(media), failures, "picture").ok()?;
+    Some((image, label))
 }
 
 fn resolve_image_fill(
@@ -8956,6 +8967,49 @@ mod tests {
                     message: "unsupported OLE content retained as bounds".to_owned(),
                 };
                 4
+            ]
+        );
+    }
+
+    #[test]
+    fn ole_emf_and_jpeg_previews_are_renderer_content() {
+        let children = [
+            ole_frame("rIdEmf", 12_700, 12_700),
+            ole_frame("rIdJpeg", 25_400, 25_400),
+        ]
+        .join("");
+        let media = ScopedMediaIds {
+            slide: HashMap::from([
+                ("rIdEmf".to_owned(), MediaId(1)),
+                ("rIdJpeg".to_owned(), MediaId(2)),
+            ]),
+            media_content_types: HashMap::from([
+                (MediaId(1), "image/x-emf".to_owned()),
+                (MediaId(2), "image/jpeg".to_owned()),
+            ]),
+            ..ScopedMediaIds::default()
+        };
+
+        let resolved = Fixture::new(&children, "", "")
+            .context()
+            .resolve_slide_with_media((720.0, 540.0), &media)
+            .unwrap();
+
+        assert_eq!(resolved.shapes.len(), 2);
+        assert!(resolved.shapes.iter().all(|shape| {
+            matches!(shape.content, ResolvedContent::Image(_))
+                && shape.geometry == ResolvedGeometry::Rectangle
+                && shape.unsupported == Some("embedded OLE interactivity")
+        }));
+        assert_eq!(
+            resolved
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "OLE object rendered as a static EMF preview. Embedded OLE interactivity is not rendered",
+                "OLE object rendered as a static JPEG preview. Embedded OLE interactivity is not rendered",
             ]
         );
     }
