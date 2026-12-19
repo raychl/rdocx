@@ -3666,16 +3666,22 @@ fn parse_attribute_name(xml: &[u8], inherited: &NamespaceBindings) -> Result<Opt
                 let is_attribute_name = scope.element_uri(child.name().as_ref()) == Some(P_NS)
                     && local_name(child.name().as_ref()) == b"attrName";
                 let raw = capture_element(&mut reader, &child)?;
-                if is_attribute_name {
-                    set_once(&mut value, direct_text(&raw)?, "attrName")?;
+                if is_attribute_name && value.is_none() {
+                    // DV-PATCH-004: WPS 演示的 motion 行为会在同一 attrNameLst 中输出
+                    // `<attrName>ppt_x</attrName><attrName>ppt_y</attrName>` 两个属性名
+                    // （PowerPoint 对 animMotion 的标准写法）。TimingSet/TimingAnimate 只有
+                    // 单值 attribute_name，原 `set_once` 将第二个判为 duplicate，导致整张
+                    // slide 解析失败（中文培训样本 slide2/3/7/16/24/33/41 等）。改为保留第一个。
+                    value = Some(direct_text(&raw)?);
                 }
             }
             Event::Empty(child) => {
                 let scope = root.as_ref().expect("root").with_start(&child)?;
                 if scope.element_uri(child.name().as_ref()) == Some(P_NS)
                     && local_name(child.name().as_ref()) == b"attrName"
+                    && value.is_none()
                 {
-                    set_once(&mut value, None, "attrName")?;
+                    value = Some(None);
                 }
             }
             Event::End(_) | Event::Eof => return Ok(value.flatten()),
@@ -4687,5 +4693,18 @@ mod fx214_timing_frames {
         let (_, _, immediate_bytes) =
             parse_node_frames(nested_list.as_bytes(), &scope, b"tnLst").unwrap();
         assert!(immediate_bytes <= nested_list.len());
+    }
+
+    #[test]
+    fn duplicate_attr_names_keep_the_first_instead_of_failing() {
+        // DV-PATCH-004: WPS 演示的 animMotion 在 attrNameLst 中同时给出 ppt_x/ppt_y。
+        let xml = format!(
+            r#"<p:timing xmlns:p="{P_NS}"><p:tnLst><p:anim calcmode="lin" valueType="num"><p:cBhvr><p:cTn id="7" dur="500" fill="hold"/><p:tgtEl><p:spTgt spid="16"/></p:tgtEl><p:attrNameLst><p:attrName>ppt_x</p:attrName><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm="0"><p:val><p:strVal val="0"/></p:val></p:tav></p:tavLst></p:anim></p:tnLst></p:timing>"#
+        );
+        let timing = CT_Timing::from_xml(xml.as_bytes()).unwrap();
+        let TimingNode::Animate(anim) = &timing.nodes()[0] else {
+            panic!("expected animate node");
+        };
+        assert_eq!(anim.attribute_name.as_deref(), Some("ppt_x"));
     }
 }

@@ -273,7 +273,13 @@ impl LineJoin {
     }
 
     pub fn miter(limit: Option<i32>) -> Result<Self> {
-        if let Some(limit) = limit {
+        // DV-PATCH-004: WPS 演示等生成方会输出 `<a:miter lim="0"/>`（ECMA-376 要求
+        // 正百分比，但 PowerPoint/WPS 容忍并渲染为默认斜接）。原实现将其判为 malformed
+        // 导致整个 slide 解析失败（中文培训样本 slide7）。这里放宽为接受 0/非负值，
+        // 负值仍拒绝；渲染层不使用该值（oxml-pdf 固定 MiterJoin 默认限制）。
+        if let Some(limit) = limit
+            && limit < 0
+        {
             validate_positive_percentage("miter", "lim", limit)?;
         }
         Ok(Self::Miter {
@@ -727,7 +733,9 @@ fn write_join<W: Write>(writer: &mut Writer<W>, join: &LineJoin) -> Result<()> {
             raw_children,
         } => ("a:miter", *limit, raw_children),
     };
-    if let Some(limit) = limit {
+    if let Some(limit) = limit
+        && limit < 0
+    {
         validate_positive_percentage("miter", "lim", limit)?;
     }
     let limit_text = limit.map(|value| value.to_string());
@@ -1153,7 +1161,7 @@ mod tests {
             br#"<a:ln><a:prstDash val="longer"/></a:ln>"#,
             br#"<a:ln><a:custDash><a:ds sp="100000"/></a:custDash></a:ln>"#,
             br#"<a:ln><a:custDash><a:ds d="0" sp="100000"/></a:custDash></a:ln>"#,
-            br#"<a:ln><a:miter lim="0"/></a:ln>"#,
+            br#"<a:ln><a:miter lim="-1"/></a:ln>"#,
             br#"<a:ln><a:headEnd type="spear"/></a:ln>"#,
             br#"<a:ln><a:tailEnd w="huge"/></a:ln>"#,
         ];
@@ -1173,5 +1181,21 @@ mod tests {
             CT_LineProperties::from_xml(cases[1]),
             Err(LineError::LineWidthOutOfRange(20_116_801))
         ));
+    }
+
+    #[test]
+    fn miter_zero_limit_is_tolerated_and_round_trips() {
+        // DV-PATCH-004: WPS 演示输出 `<a:miter lim="0"/>`，幂等解析并保留原属性。
+        let xml = br#"<a:ln w="16291" cap="flat"><a:noFill/><a:prstDash val="solid"/><a:miter lim="0"/></a:ln>"#;
+        let parsed = CT_LineProperties::from_xml(xml).unwrap();
+        assert!(matches!(
+            parsed.join,
+            Some(LineJoin::Miter {
+                limit: Some(0),
+                ..
+            })
+        ));
+        let written = parsed.to_xml().unwrap();
+        assert_eq!(CT_LineProperties::from_xml(&written).unwrap(), parsed);
     }
 }
