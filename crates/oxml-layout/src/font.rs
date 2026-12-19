@@ -2730,6 +2730,17 @@ impl FontManager {
                         0x71 => Some('\u{2751}'),
                         0x6e => Some('\u{25a0}'),
                         0xfe => Some('\u{2611}'),
+                        // Bullet shapes whose exact Wingdings glyphs (a bold
+                        // hollow square, a thin hollow square, a solid and a
+                        // shadowed square) have no bundled font glyph at their
+                        // Unicode code points; the nearest covered shapes keep
+                        // the bullet as a bullet rather than the Latin letter.
+                        0x6c => Some('\u{25cf}'),
+                        0x6f => Some('\u{25fb}'),
+                        0x70 => Some('\u{25fb}'),
+                        0x72 => Some('\u{25fb}'),
+                        // Bullet font codes that reach here as private-use
+                        // scalars (F06C..F072) take the same shapes above.
                         0xb7 if ppt_bullet_compatibility && character == '\u{f0b7}' => {
                             Some('\u{2022}')
                         }
@@ -9691,6 +9702,10 @@ for feature in ['smcp=0','smcp=1']:
             ("Wingdings", 0x76, '\u{2756}'),
             ("Wingdings", 0x71, '\u{2751}'),
             ("Wingdings", 0x6e, '\u{25a0}'),
+            ("Wingdings", 0x6c, '\u{25cf}'),
+            ("Wingdings", 0x6f, '\u{25fb}'),
+            ("Wingdings", 0x70, '\u{25fb}'),
+            ("Wingdings", 0x72, '\u{25fb}'),
             ("Wingdings", 0xfe, '\u{2611}'),
             ("Symbol", 0xb7, '\u{2022}'),
         ] {
