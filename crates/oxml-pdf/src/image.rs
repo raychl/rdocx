@@ -63,6 +63,62 @@ pub fn classify_image_draw(data: &[u8], content_type: &str) -> ImageDrawClass {
     }
 }
 
+/// One-pass visibility for the render gate's PNG path.
+///
+/// Uses the bounded inflate the size gate applied, then inspects decoded
+/// pixels without materialising RGB output: opaque and grayscale images always
+/// paint (the raster path ignores stored alpha for grayscale), while indexed
+/// and RGBA images paint when any pixel alpha is non-zero.
+fn png_paints_visible_pixel(data: &[u8]) -> Option<bool> {
+    let PngRaster {
+        color_type,
+        palette,
+        palette_alpha,
+        unfiltered,
+        channels,
+        ..
+    } = decode_png_raster(data, true)?;
+    match color_type {
+        0 | 2 | 4 => Some(true),
+        3 => {
+            if palette.len() < 3 {
+                return None;
+            }
+            let pixel_count = unfiltered.len() / channels;
+            Some(
+                unfiltered
+                    .iter()
+                    .take(pixel_count)
+                    .any(|&index| palette_alpha.get(index as usize).copied().unwrap_or(255) != 0),
+            )
+        }
+        6 => Some(unfiltered.chunks_exact(channels).any(|pixel| pixel[3] != 0)),
+        _ => None,
+    }
+}
+
+/// Decode a PNG or JPEG once and report whether drawing it over a uniform
+/// black or white background changes any pixel at 1:1.
+///
+/// This is the single-decode equivalent of classifying the bytes with
+/// [`classify_image_draw`] and then rasterising a page-sized candidate over
+/// each background. Returns `None` when the bytes cannot be decoded. For
+/// JPEG, `Some(false)` matches the raster path painting nothing when the full
+/// pixel decode fails, while a successful decode is always visible.
+pub fn raster_image_visibility(data: &[u8]) -> Option<bool> {
+    match ImageFormat::sniff(data) {
+        Some(ImageFormat::Png) => png_paints_visible_pixel(data),
+        Some(ImageFormat::Jpeg) => {
+            let info = probe(data)?;
+            if info.format != ImageFormat::Jpeg || info.width_px == 0 || info.height_px == 0 {
+                return Some(false);
+            }
+            Some(crate::raster::decode_jpeg_pixmap(data, info.width_px, info.height_px).is_some())
+        }
+        _ => None,
+    }
+}
+
 /// Decode image bytes into a format suitable for PDF embedding.
 ///
 /// JPEG images are passed through directly (the PDF viewer decodes them).
@@ -293,8 +349,23 @@ fn decode_png_or_other(data: &[u8]) -> Option<DecodedImage> {
     decode_png(data)
 }
 
-/// Minimal PNG decoding to raw RGB + optional alpha.
-fn decode_png(data: &[u8]) -> Option<DecodedImage> {
+/// PNG header fields and unfiltered scanlines shared by the raster decoder
+/// and the visibility check.
+struct PngRaster {
+    width: u32,
+    height: u32,
+    color_type: u8,
+    palette: Vec<u8>,
+    palette_alpha: Vec<u8>,
+    unfiltered: Vec<u8>,
+    channels: usize,
+}
+
+/// Parse a PNG container, inflate its IDAT stream and unfilter the scanlines.
+/// `bounded_inflate` limits the stream to the expected scanline size, matching
+/// the render size gate; the unbounded form keeps the raster decoder's
+/// established tolerance for trailing decompressed bytes.
+fn decode_png_raster(data: &[u8], bounded_inflate: bool) -> Option<PngRaster> {
     // Validate PNG signature
     if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -357,9 +428,6 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         return None;
     }
 
-    // Decompress the IDAT data (zlib deflate)
-    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data).ok()?;
-
     // Unfilter the scanlines
     let channels: usize = match color_type {
         0 => 1, // Grayscale
@@ -401,6 +469,12 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
                 .checked_mul(pass_height)?,
         )?;
     }
+    // Decompress the IDAT data (zlib deflate)
+    let decompressed = if bounded_inflate {
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat_data, expected).ok()?
+    } else {
+        miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data).ok()?
+    };
     if decompressed.len() < expected {
         return None;
     }
@@ -427,15 +501,43 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
                 filter
             };
             unfilter_png_row(raw, &previous, &mut row, channels, filter)?;
-            for (column, x) in (x0..width_usize).step_by(dx).enumerate() {
-                let destination = y * stride + x * channels;
-                unfiltered[destination..destination + channels]
-                    .copy_from_slice(&row[column * channels..(column + 1) * channels]);
+            if interlace == 0 {
+                let start = y * stride;
+                unfiltered[start..start + pass_stride].copy_from_slice(&row);
+            } else {
+                for (column, x) in (x0..width_usize).step_by(dx).enumerate() {
+                    let destination = y * stride + x * channels;
+                    unfiltered[destination..destination + channels]
+                        .copy_from_slice(&row[column * channels..(column + 1) * channels]);
+                }
             }
             std::mem::swap(&mut row, &mut previous);
             cursor = end;
         }
     }
+
+    Some(PngRaster {
+        width,
+        height,
+        color_type,
+        palette,
+        palette_alpha,
+        unfiltered,
+        channels,
+    })
+}
+
+/// Minimal PNG decoding to raw RGB + optional alpha.
+fn decode_png(data: &[u8]) -> Option<DecodedImage> {
+    let PngRaster {
+        width,
+        height,
+        color_type,
+        palette,
+        palette_alpha,
+        unfiltered,
+        channels,
+    } = decode_png_raster(data, false)?;
 
     // Separate color and alpha channels
     match color_type {
@@ -2139,6 +2241,65 @@ pub(crate) mod tests {
 
         let decoded = decode_image(&png, "image/png").expect("should still decode");
         assert_eq!(decoded.data, vec![255, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn raster_image_visibility_matches_raster_paint_semantics() {
+        for color_type in [0, 2, 4, 6] {
+            let (png, _) = fx281_png(4, 3, color_type, false, false);
+            assert_eq!(
+                raster_image_visibility(&png),
+                Some(true),
+                "opaque or grayscale-alpha colour type {color_type} paints"
+            );
+        }
+
+        // A fully transparent RGBA image paints nothing.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let raw = [0u8, 255, 0, 0, 0, 0, 255, 0, 0];
+        let mut transparent_rgba = b"\x89PNG\r\n\x1a\n".to_vec();
+        transparent_rgba.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        transparent_rgba.extend_from_slice(&png_chunk(
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+        ));
+        transparent_rgba.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert_eq!(raster_image_visibility(&transparent_rgba), Some(false));
+
+        let palette = [255, 0, 0, 0, 255, 0];
+        let transparent = indexed_png(2, 1, &palette, Some(&[0]), &[0, 0]);
+        assert_eq!(raster_image_visibility(&transparent), Some(false));
+        let visible = indexed_png(2, 1, &palette, Some(&[0]), &[0, 1]);
+        assert_eq!(raster_image_visibility(&visible), Some(true));
+        assert_eq!(
+            raster_image_visibility(&indexed_png(1, 1, &[], None, &[0])),
+            None,
+            "missing palette stays a decode failure"
+        );
+
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(
+                &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255],
+                2,
+                2,
+                jpeg_encoder::ColorType::Rgb,
+            )
+            .expect("encode JPEG fixture");
+        assert_eq!(raster_image_visibility(&jpeg), Some(true));
+        let header_only_jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00,
+            0x03, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            raster_image_visibility(&header_only_jpeg),
+            Some(false),
+            "a header passing probe but failing pixel decode paints nothing"
+        );
+        assert_eq!(raster_image_visibility(b"not an image"), None);
     }
 
     fn fx281_png(

@@ -31094,10 +31094,20 @@ fn render_compatible_media(
     content_type: &str,
 ) -> std::result::Result<bool, &'static str> {
     let format = ImageFormat::sniff(bytes);
-    if let Some(format @ (ImageFormat::Png | ImageFormat::Jpeg)) = format
-        && !render_media_within_decode_bounds(bytes, format)?
-    {
-        return Err("could not be decoded");
+    if let Some(format @ (ImageFormat::Png | ImageFormat::Jpeg)) = format {
+        if !render_media_within_decode_bounds(bytes, format)? {
+            return Err("could not be decoded");
+        }
+        let Some(info) = probe(bytes).filter(|info| info.width_px > 0 && info.height_px > 0) else {
+            return Err("could not be decoded");
+        };
+        if format == ImageFormat::Jpeg && (info.bit_depth != 8 || info.channels != 3) {
+            return Ok(false);
+        }
+        // Visibility is a property of the decoded pixels, so decode once
+        // instead of classifying, then rasterising a page-sized candidate over
+        // black and white backgrounds and scanning for a differing pixel.
+        return oxml_pdf::raster_image_visibility(bytes).ok_or("could not be decoded");
     }
     match oxml_pdf::classify_image_draw(bytes, content_type) {
         oxml_pdf::ImageDrawClass::UnsupportedFormat { kind: "emf" } => {
@@ -31243,7 +31253,7 @@ fn render_media_within_decode_bounds(
     if expected > MAX_RENDER_PREVIEW_DECODED_BYTES {
         return Err("exceeds the 64 MiB decoded-image render limit");
     }
-    let mut idat = Vec::new();
+    let mut idat_len = 0usize;
     let mut offset = 33usize;
     while offset < bytes.len() {
         let Some(length_bytes) = bytes.get(offset..offset.saturating_add(4)) else {
@@ -31262,27 +31272,24 @@ fn render_media_within_decode_bounds(
         let Some(chunk_end) = payload_end.checked_add(4) else {
             return Ok(false);
         };
-        let (Some(kind), Some(payload), Some(_)) = (
+        let (Some(kind), Some(_)) = (
             bytes.get(kind_start..payload_start),
-            bytes.get(payload_start..payload_end),
             bytes.get(payload_end..chunk_end),
         ) else {
             return Ok(false);
         };
         if kind == b"IDAT" {
-            if idat.len().saturating_add(payload.len()) > MAX_RENDER_PREVIEW_BYTES {
+            idat_len = idat_len.saturating_add(length);
+            if idat_len > MAX_RENDER_PREVIEW_BYTES {
                 return Err("exceeds the 16 MiB encoded-image render limit");
             }
-            idat.extend_from_slice(payload);
         }
         if kind == b"IEND" {
             break;
         }
         offset = chunk_end;
     }
-    Ok(!idat.is_empty()
-        && miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected)
-            .is_ok_and(|decoded| decoded.len() >= expected))
+    Ok(idat_len > 0)
 }
 
 #[cfg(feature = "render")]

@@ -1861,7 +1861,7 @@ pub(crate) fn fx301_take_raster_counts(probe: &crate::Fx305Probe) -> Fx301Raster
         .unwrap_or_default()
 }
 
-fn decode_jpeg_pixmap(data: &[u8], width: u32, height: u32) -> Option<Pixmap> {
+pub(crate) fn decode_jpeg_pixmap(data: &[u8], width: u32, height: u32) -> Option<Pixmap> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     let rgba = decoder.decode().ok()?;

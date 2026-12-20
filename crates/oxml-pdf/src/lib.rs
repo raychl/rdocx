@@ -59,7 +59,7 @@ pub struct PdfFormField {
     pub occurrences: Vec<Vec<PdfFormWidget>>,
 }
 
-pub use image::{ImageDrawClass, classify_image_draw};
+pub use image::{ImageDrawClass, classify_image_draw, raster_image_visibility};
 
 pub use conformance::{PdfConformance, PdfError, PdfOptions};
 pub use raster::{RasterError, RasterFormat, RasterOptions, RasterOutput, RgbPage};
