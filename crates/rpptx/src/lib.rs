@@ -27708,6 +27708,7 @@ fn render_notes_pages(
     let shell_layout = assembly.slides[0].layout.clone();
     let shell_master = assembly.slides[0].master.clone();
     let mut export_package = package.clone();
+    let mut media_validation_cache = MediaValidationCache::new();
     let mut pages = Vec::with_capacity(assembly.slides.len());
     let mut diagnostics = assembly.layout.diagnostics.clone();
     let mut seen_font_facts = assembly.font_manager.current_font_diagnostics().to_vec();
@@ -27748,6 +27749,7 @@ fn render_notes_pages(
             &shell_layout,
             &shell_master,
             &mut assembly.input.media,
+            &mut media_validation_cache,
             &mut assembly.font_manager,
             assembly.table_styles.as_ref(),
         )?;
@@ -27928,6 +27930,7 @@ fn render_handout_pages(
     let shell_master = assembly.slides[0].master.clone();
     let capacity = handout_layout.slides_per_page();
     let page_count = assembly.layout.pages.len().div_ceil(capacity);
+    let mut media_validation_cache = MediaValidationCache::new();
     let mut pages = Vec::with_capacity(page_count);
     let mut diagnostics = assembly.layout.diagnostics.clone();
     let mut seen_font_facts = assembly.font_manager.current_font_diagnostics().to_vec();
@@ -27946,6 +27949,7 @@ fn render_handout_pages(
             &shell_layout,
             &shell_master,
             &mut assembly.input.media,
+            &mut media_validation_cache,
             &mut assembly.font_manager,
             assembly.table_styles.as_ref(),
         )?;
@@ -28375,6 +28379,7 @@ fn render_export_surface(
     shell_layout: &CT_SlideLayout,
     shell_master: &CT_SlideMaster,
     deck_media: &mut HashMap<MediaId, MediaData>,
+    media_validation_cache: &mut MediaValidationCache,
     font_manager: &mut FontManager,
     table_styles: Option<&CT_TableStyleList>,
 ) -> Result<(
@@ -28400,6 +28405,7 @@ fn render_export_surface(
         [source_part, source_part, source_part],
         [&slide.common_slide_data.shape_tree.children, empty, empty],
         deck_media,
+        media_validation_cache,
     )?;
     let expansion = diagram::expand_tree(&mut slide.common_slide_data.shape_tree, &diagrams.slide);
     let mut context = ResolveCtx::new(
@@ -30312,6 +30318,7 @@ fn prepare_render_context(
         .ok_or_else(|| render_failure("presentation relationships are missing"))?;
 
     let mut media = HashMap::new();
+    let mut media_validation_cache = MediaValidationCache::new();
     #[cfg(test)]
     PREPARED_MEDIA_ASSEMBLY_COUNT.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
@@ -30367,6 +30374,7 @@ fn prepare_render_context(
                     &master.common_slide_data.shape_tree.children,
                 ],
                 &mut media,
+                &mut media_validation_cache,
             )?;
         let mut slide_expansion = diagram::expand_tree(
             &mut slide.common_slide_data.shape_tree,
@@ -30800,12 +30808,22 @@ fn render_table_styles(
         })
 }
 
+/// Caches media compatibility validation across slides of one render assembly.
+///
+/// `render_compatible_media` decodes each image and rasterizes a comparison page
+/// twice per background; identical media content (a master logo repeated on
+/// every slide, or a picture reused across slides) otherwise pays that cost once
+/// per relationship occurrence.
+#[cfg(feature = "render")]
+type MediaValidationCache = HashMap<(MediaId, String), std::result::Result<bool, &'static str>>;
+
 #[cfg(feature = "render")]
 fn render_scoped_resources(
     package: &OpcPackage,
     parts: [&str; 3],
     shape_trees: [&[ShapeTreeChild]; 3],
     deck_media: &mut HashMap<MediaId, MediaData>,
+    media_validation_cache: &mut MediaValidationCache,
 ) -> Result<(
     ScopedMediaIds,
     ScopedMediaFailures,
@@ -30813,9 +30831,27 @@ fn render_scoped_resources(
     ScopedChartResources,
     ScopedDiagramResources,
 )> {
-    let slide = render_part_resources(package, parts[0], shape_trees[0], deck_media)?;
-    let layout = render_part_resources(package, parts[1], shape_trees[1], deck_media)?;
-    let master = render_part_resources(package, parts[2], shape_trees[2], deck_media)?;
+    let slide = render_part_resources(
+        package,
+        parts[0],
+        shape_trees[0],
+        deck_media,
+        media_validation_cache,
+    )?;
+    let layout = render_part_resources(
+        package,
+        parts[1],
+        shape_trees[1],
+        deck_media,
+        media_validation_cache,
+    )?;
+    let master = render_part_resources(
+        package,
+        parts[2],
+        shape_trees[2],
+        deck_media,
+        media_validation_cache,
+    )?;
     Ok((
         ScopedMediaIds {
             slide: slide.media_ids,
@@ -30873,6 +30909,7 @@ fn render_part_resources(
     source_part: &str,
     shape_tree: &[ShapeTreeChild],
     deck_media: &mut HashMap<MediaId, MediaData>,
+    media_validation_cache: &mut MediaValidationCache,
 ) -> Result<RenderPartResources> {
     let mut media_ids = HashMap::new();
     let mut media_failures = HashMap::new();
@@ -30922,7 +30959,11 @@ fn render_part_resources(
             .content_type_for(&target)
             .unwrap_or("application/octet-stream")
             .to_owned();
-        match render_compatible_media(bytes, &content_type) {
+        let media_id = MediaId::from_bytes(bytes);
+        let validation = media_validation_cache
+            .entry((media_id, content_type.clone()))
+            .or_insert_with(|| render_compatible_media(bytes, &content_type));
+        match *validation {
             Ok(true) => {}
             Ok(false) => continue,
             Err(message) => {
@@ -30930,7 +30971,6 @@ fn render_part_resources(
                 continue;
             }
         }
-        let media_id = MediaId::from_bytes(bytes);
         deck_media.entry(media_id).or_insert_with(|| MediaData {
             bytes: bytes.to_vec(),
             content_type,
@@ -31056,6 +31096,10 @@ fn render_compatible_media(
     let width = f64::from(info.width_px);
     let height = f64::from(info.height_px);
     let media_id = MediaId::from_bytes(bytes);
+    // The baseline page is a uniform filled rect at integer 72-dpi dimensions, so
+    // it flattens to a single solid RGB value. Rasterising only the candidate and
+    // scanning for any differing channel skips the baseline render, two PNG
+    // encodes, and two PNG decodes while keeping the same visibility verdict.
     Ok([Color::BLACK, Color::WHITE].into_iter().any(|background| {
         let background_element = PositionedElement::FilledRect {
             rect: Rect {
@@ -31066,12 +31110,6 @@ fn render_compatible_media(
             },
             color: background,
         };
-        let baseline = LayoutResult::new(
-            vec![PageFrame::new(1, width, height, vec![background_element.clone()]).into()],
-            Vec::new(),
-            None,
-            Vec::new(),
-        );
         let candidate = LayoutResult::new(
             vec![
                 PageFrame::new(
@@ -31099,9 +31137,13 @@ fn render_compatible_media(
             None,
             Vec::new(),
         );
-        oxml_pdf::render_page_to_png(&baseline, 0, 72.0)
-            .zip(oxml_pdf::render_page_to_png(&candidate, 0, 72.0))
-            .is_some_and(|(baseline, candidate)| baseline != candidate)
+        let background_rgb = if background == Color::WHITE {
+            255u8
+        } else {
+            0u8
+        };
+        oxml_pdf::render_page_to_rgb(&candidate, 0, 72.0)
+            .is_some_and(|page| page.rgb.iter().any(|channel| *channel != background_rgb))
     }))
 }
 
