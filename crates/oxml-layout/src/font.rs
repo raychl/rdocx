@@ -3058,6 +3058,14 @@ impl FontManager {
             {
                 return Some(id);
             }
+            // Caller-supplied labels (aliases) are valid resolution targets for
+            // fallback names too: a font injected under a fallback label (e.g.
+            // "Arial") must satisfy generic fallback lookups of missing families.
+            if let Some(ids) = self.caller_aliases.get(&family.to_lowercase())
+                && let Some(id) = best_caller_face(&self.db, ids, weight, style)
+            {
+                return Some(id);
+            }
             if let Some(ids) = self.embedded_aliases.get(&family.to_lowercase())
                 && let Some(id) = best_caller_face(&self.db, ids, weight, style)
             {
