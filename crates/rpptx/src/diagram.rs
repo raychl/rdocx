@@ -12,7 +12,7 @@ use oxml_drawing::xfrm::{CT_Point2D, CT_PositiveSize2D, CT_Transform2D};
 use oxml_layout::{Diagnostic, Rect};
 use rpptx_oxml::connector::CT_ConnectionShape;
 use rpptx_oxml::diagram::{
-    CT_DiagramColorsDefinition, CT_DiagramData, CT_DiagramLayoutDefinition,
+    CT_DiagramColorsDefinition, CT_DiagramData, CT_DiagramDrawing, CT_DiagramLayoutDefinition,
     CT_DiagramStyleDefinition, DiagramColorRenderLabel, DiagramConnectionKind, DiagramLayoutFamily,
     DiagramPointKind, DiagramRelationshipIds, DiagramRenderInstruction,
     DiagramRenderInstructionKind, DiagramShapeStyle,
@@ -39,6 +39,9 @@ pub(crate) struct DiagramResources {
     pub(crate) layout: Result<Box<CT_DiagramLayoutDefinition>, String>,
     pub(crate) style: Result<Box<CT_DiagramStyleDefinition>, String>,
     pub(crate) colors: Result<Box<CT_DiagramColorsDefinition>, String>,
+    /// Cached final drawing from the producing application (`dsp:drawing`).
+    /// Used only when the layout program cannot be interpreted.
+    pub(crate) drawing: Option<Result<Box<CT_DiagramDrawing>, String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -190,6 +193,25 @@ fn expand_children(
                 *child = ShapeTreeChild::GroupShape(Box::new(group));
             }
             Err(reason) => {
+                if let Some(group) = cached_drawing_group(
+                    frame,
+                    resources,
+                    relationships,
+                    frame_id,
+                    &frame_name,
+                    allocator,
+                ) {
+                    if let Ok(bounds) = frame_bounds(frame) {
+                        record_group_clip(&group, bounds, result);
+                    }
+                    *child = ShapeTreeChild::GroupShape(Box::new(group));
+                    result.diagnostics.push(Diagnostic {
+                        message: format!(
+                            "SmartArt layout `{identity}` interpreted from cached drawing: {reason}"
+                        ),
+                    });
+                    continue;
+                }
                 let (fallback, placeholder_error) =
                     match placeholder_group(frame, frame_id, &frame_name, allocator) {
                         Ok(placeholder) => {
@@ -213,6 +235,44 @@ fn expand_children(
             }
         }
     }
+}
+
+/// Draws the authoring application's cached SmartArt drawing when the layout
+/// program cannot be interpreted. The cached shapes already carry final
+/// positions, fills, styles and text relative to the diagram frame, so they
+/// replace the frame with one group of ordinary shapes.
+fn cached_drawing_group(
+    frame: &CT_GraphicFrame,
+    resources: &HashMap<String, DiagramResources>,
+    relationships: &DiagramRelationshipIds,
+    frame_id: u32,
+    frame_name: &str,
+    allocator: &mut ShapeIdAllocator,
+) -> Option<CT_GroupShape> {
+    let resource = resources.get(&relationships.data)?;
+    let drawing = resource.drawing.as_ref()?.as_ref().ok()?;
+    let shapes = drawing.presentation_shapes(|| allocator.allocate()).ok()?;
+    if shapes.is_empty() {
+        return None;
+    }
+    // Cached drawing shapes live in the diagram's own origin-based space; the
+    // frame's rotation belongs to the graphic frame transform, so map each
+    // shape by the frame's translation before handing the group to the
+    // ordinary frame group transform.
+    let frame_offset = frame.transform.offset.as_ref()?;
+    let mut shapes = shapes;
+    for shape in &mut shapes {
+        let transform = shape.shape_properties.transform.as_mut()?;
+        let offset = transform.offset.as_mut()?;
+        offset.x = Emu(offset.x.0.checked_add(frame_offset.x.0)?);
+        offset.y = Emu(offset.y.0.checked_add(frame_offset.y.0)?);
+    }
+    let mut group = CT_GroupShape::new_empty(frame_id, frame_name);
+    for shape in shapes {
+        group.children.push(ShapeTreeChild::Shape(shape));
+    }
+    apply_frame_transform(&mut group, frame).ok()?;
+    Some(group)
 }
 
 fn record_group_clip(group: &CT_GroupShape, bounds: Rect, result: &mut ExpansionResult) {
@@ -5474,5 +5534,72 @@ mod tests {
             assert!(result.shapes[index * 2].text.is_none());
         }
         assert!(result.shapes[3].rect.width > result.shapes[1].rect.width);
+    }
+
+    #[test]
+    fn cached_drawing_fallback_replaces_unsupported_smartart() {
+        let p_ns = "http://schemas.openxmlformats.org/presentationml/2006/main";
+        let frame_xml = format!(
+            r#"<p:graphicFrame xmlns:p="{p_ns}" xmlns:a="{A_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:dgm="{DGM_NS}"><p:nvGraphicFramePr><p:cNvPr id="34" name="SmartArt"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="127000" y="254000"/><a:ext cx="1270000" cy="1270000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds r:dm="d1" r:lo="l1" r:qs="s1" r:cs="c1"/></a:graphicData></a:graphic></p:graphicFrame>"#
+        );
+        let frame = CT_GraphicFrame::from_xml(frame_xml.as_bytes()).unwrap();
+        let _ = &frame;
+        let mut tree = CT_ShapeTree::from_xml(
+            format!(
+                r#"<p:spTree xmlns:p="{p_ns}" xmlns:a="{A_NS}"><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{}</p:spTree>"#,
+                String::from_utf8(frame.to_xml().unwrap()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            tree.children.last(),
+            Some(ShapeTreeChild::GraphicFrame(_))
+        ));
+        let drawing_xml = format!(
+            r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="{A_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="2" name="G"/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr><dsp:sp modelId="{{A}}"><dsp:nvSpPr><dsp:cNvPr id="3" name="Node"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="10000" y="20000"/><a:ext cx="30000" cy="30000"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="bg2"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN"/><a:t>中心</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#
+        );
+        let drawing = rpptx_oxml::diagram::CT_DiagramDrawing::from_xml(drawing_xml.as_bytes())
+            .map(|d| Box::new(d))
+            .map_err(|e| e.to_string());
+        let mut resources = HashMap::new();
+        resources.insert(
+            "d1".to_owned(),
+            DiagramResources {
+                relationships: DiagramRelationshipIds::from_xml(
+                    format!(
+                        r#"<dgm:relIds xmlns:dgm="{DGM_NS}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:dm="d1" r:lo="l1" r:qs="s1" r:cs="c1"/>"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap(),
+                data: Err("unsupported demo layout".to_owned()),
+                layout: Err("unsupported demo layout".to_owned()),
+                style: Err("unsupported demo layout".to_owned()),
+                colors: Err("unsupported demo layout".to_owned()),
+                drawing: Some(drawing),
+            },
+        );
+        let result = expand_tree(&mut tree, &resources);
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("interpreted from cached drawing"),
+            "{:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.clips.len(), 1);
+        let ShapeTreeChild::GroupShape(group) = &tree.children[0] else {
+            panic!("expected group: {:?}", tree.children);
+        };
+        assert_eq!(group.children.len(), 1);
+        let ShapeTreeChild::Shape(shape) = &group.children[0] else {
+            panic!("expected shape");
+        };
+        let transform = shape.shape_properties.transform.as_ref().unwrap();
+        // Frame offset (127000, 254000) is added to the cached (10000, 20000).
+        assert_eq!(transform.offset.as_ref().unwrap().x.0, 137000);
+        assert_eq!(transform.offset.as_ref().unwrap().y.0, 274000);
     }
 }

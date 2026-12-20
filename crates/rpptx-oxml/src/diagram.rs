@@ -774,6 +774,177 @@ impl CT_DiagramDrawing {
     pub fn to_xml(&self) -> Vec<u8> {
         self.raw_xml.clone()
     }
+
+    /// Parses the cached final drawing shape tree as PresentationML shapes.
+    ///
+    /// The `dsp:drawing` part caches the authoring application's final
+    /// SmartArt layout: one `dsp:sp` per painted node with its absolute
+    /// transform, fill, style and text. Rewriting those shapes to `p:sp`
+    /// lets the normal layout pipeline draw them when the diagram layout
+    /// program itself cannot be interpreted. The caller supplies fresh shape
+    /// ids so the expanded shapes never collide with slide shapes.
+    pub fn presentation_shapes(
+        &self,
+        mut allocate: impl FnMut() -> u32,
+    ) -> Result<Vec<crate::shape_tree::CT_Shape>> {
+        let (drawing, children, _) = root_and_children_impl(
+            &self.raw_xml,
+            b"drawing",
+            Some(DSP_NS),
+            &NamespaceBindings::default(),
+        )?;
+        let namespaces = NamespaceBindings::default().with_start(&drawing)?;
+        let mut shapes = Vec::new();
+        for shape_tree in direct_children(&children, &namespaces, DSP_NS, b"spTree")? {
+            let (_tree_start, tree_children, _) =
+                root_and_children_impl(&shape_tree, b"spTree", Some(DSP_NS), &namespaces)?;
+            for raw in direct_children(&tree_children, &namespaces, DSP_NS, b"sp")? {
+                let id = allocate();
+                shapes.push(drawing_shape_to_presentation(&raw, id)?);
+            }
+        }
+        Ok(shapes)
+    }
+}
+
+/// Rewrites one `dsp:sp` subtree into a `p:sp` and parses it as a shape.
+///
+/// The cached drawing uses the same `a:` children as PresentationML but binds
+/// its shape-shell elements to the `dsp:` prefix. A cached `dsp:txXfrm`
+/// repeats the shape transform for the text box, which `p:sp` expresses
+/// through `bodyPr`; it is dropped. Every `a:` child keeps its prefix.
+fn drawing_shape_to_presentation(raw: &[u8], id: u32) -> Result<crate::shape_tree::CT_Shape> {
+    let mut reader = Reader::from_reader(raw);
+    let mut writer = Writer::new(Vec::new());
+    let mut buffer = Vec::new();
+    let mut skip_depth = 0usize;
+    let mut wrote_id = false;
+    let mut added_nv_pr = false;
+    loop {
+        buffer.clear();
+        match reader.read_event_into(&mut buffer)? {
+            Event::Start(start) => {
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                    continue;
+                }
+                let name = start.name();
+                let raw_name = name.as_ref();
+                if raw_name == b"dsp:txXfrm" || raw_name == b"a:txXfrm" {
+                    skip_depth = 1;
+                    continue;
+                }
+                if raw_name == b"dsp:sp" {
+                    let mut rewritten = BytesStart::new("p:sp");
+                    for attribute in start.attributes() {
+                        let attribute = attribute?;
+                        let key = attribute.key.as_ref();
+                        if key == b"modelId" || key.starts_with(b"xmlns:") {
+                            continue;
+                        }
+                        push_rewritten_attribute(
+                            &mut rewritten,
+                            std::str::from_utf8(key)?,
+                            &attribute,
+                            start.decoder(),
+                        )?;
+                    }
+                    rewritten.push_attribute(("xmlns:p", crate::namespace::P_NS));
+                    rewritten.push_attribute(("xmlns:a", oxml_drawing::namespace::A_NS));
+                    rewritten.push_attribute(("xmlns:r", crate::namespace::R_NS));
+                    writer.write_event(Event::Start(rewritten))?;
+                } else if let Some(tag) = shell_rewrite(raw_name) {
+                    writer.write_event(Event::Start(BytesStart::new(tag)))?;
+                } else {
+                    writer.write_event(Event::Start(start.into_owned()))?;
+                }
+            }
+            Event::Empty(start) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let name = start.name();
+                let raw_name = name.as_ref();
+                if raw_name == b"dsp:txXfrm" || raw_name == b"a:txXfrm" {
+                    continue;
+                }
+                if raw_name == b"dsp:cNvPr" && !wrote_id {
+                    let mut rewritten = BytesStart::new("p:cNvPr");
+                    for attribute in start.attributes() {
+                        let attribute = attribute?;
+                        let key = attribute.key.as_ref();
+                        if key == b"id" || key.starts_with(b"xmlns:") {
+                            continue;
+                        }
+                        push_rewritten_attribute(
+                            &mut rewritten,
+                            std::str::from_utf8(key)?,
+                            &attribute,
+                            start.decoder(),
+                        )?;
+                    }
+                    let id_text = id.to_string();
+                    rewritten.push_attribute(("id", id_text.as_str()));
+                    wrote_id = true;
+                    writer.write_event(Event::Empty(rewritten))?;
+                } else if let Some(tag) = shell_rewrite(raw_name) {
+                    writer.write_event(Event::Empty(BytesStart::new(tag)))?;
+                } else {
+                    writer.write_event(Event::Empty(start.into_owned()))?;
+                }
+            }
+            Event::End(end) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                let raw_name = end.name();
+                let raw_name = raw_name.as_ref();
+                if raw_name == b"dsp:nvSpPr" && !added_nv_pr {
+                    writer.write_event(Event::Empty(BytesStart::new("p:nvPr")))?;
+                    added_nv_pr = true;
+                }
+                if let Some(tag) = shell_rewrite(raw_name) {
+                    writer.write_event(Event::End(BytesEnd::new(tag)))?;
+                } else {
+                    writer.write_event(Event::End(end.into_owned()))?;
+                }
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !wrote_id {
+        return Err(OxmlError::MissingElement(
+            "dsp:sp requires dsp:cNvPr id".to_owned(),
+        ));
+    }
+    let xml = writer.into_inner();
+    crate::shape_tree::CT_Shape::from_xml(&xml)
+}
+
+/// Maps a cached drawing shape-shell element (only `dsp:` prefixed names) to
+/// its PresentationML element. All shared DrawingML `a:` children keep their
+/// original names.
+fn shell_rewrite(raw_name: &[u8]) -> Option<String> {
+    let rest = raw_name.strip_prefix(b"dsp:")?;
+    match rest {
+        b"sp" | b"nvSpPr" | b"cNvSpPr" | b"nvPr" | b"spPr" | b"style" | b"txBody" => {
+            Some(format!("p:{}", String::from_utf8_lossy(rest)))
+        }
+        _ => None,
+    }
+}
+
+fn push_rewritten_attribute(
+    element: &mut BytesStart<'_>,
+    key: &str,
+    attribute: &quick_xml::events::attributes::Attribute<'_>,
+    decoder: quick_xml::encoding::Decoder,
+) -> Result<()> {
+    let value = attribute.decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)?;
+    element.push_attribute((key, value.as_ref()));
+    Ok(())
 }
 
 fn parse_points(
@@ -2044,4 +2215,45 @@ fn unexpected(start: &BytesStart<'_>) -> OxmlError {
 
 fn order(message: &str) -> OxmlError {
     OxmlError::InvalidValue(message.to_owned())
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::*;
+
+    const DRAWING: &str = r#"<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="2" name="Group"/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000" cy="1000"/><a:chOff x="0" y="0"/><a:chExt cx="1000" cy="1000"/></a:xfrm></dsp:grpSpPr><dsp:sp modelId="{A}"><dsp:nvSpPr><dsp:cNvPr id="3" name="椭圆 2"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="300"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="bg2"><a:alpha val="50000"/></a:schemeClr></a:solidFill></dsp:spPr><dsp:style><a:lnRef idx="3"><a:schemeClr val="lt1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent4"/></a:fillRef><a:effectRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" sz="2000"/><a:t>信息</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="100" y="200"/><a:ext cx="300" cy="300"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn cached_drawing_shapes_become_presentation_shapes() {
+        let drawing = CT_DiagramDrawing::from_xml(DRAWING.as_bytes()).unwrap();
+        assert_eq!(drawing.shape_count, 1);
+        let mut next = 200;
+        let shapes = drawing
+            .presentation_shapes(|| {
+                next += 1;
+                next
+            })
+            .unwrap();
+        assert_eq!(shapes.len(), 1);
+        let shape = &shapes[0];
+        assert_eq!(shape.non_visual_id(), Some(201));
+        let xml = shape.to_xml().unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(xml.contains("<a:prstGeom prst=\"ellipse\">"), "{xml}");
+        assert!(xml.contains("<a:t>信息</a:t>"), "{xml}");
+        assert!(!xml.contains("txXfrm"), "{xml}");
+        assert!(!xml.contains("dsp:"), "{xml}");
+        let transform = shape.shape_properties.transform.as_ref().unwrap();
+        assert_eq!(transform.offset.as_ref().unwrap().x.0, 100);
+        assert_eq!(transform.offset.as_ref().unwrap().y.0, 200);
+    }
+
+    #[test]
+    fn cached_drawing_without_sp_shapes_returns_empty() {
+        let empty = CT_DiagramDrawing::from_xml(
+            br#"<d:drawing xmlns:d="http://schemas.microsoft.com/office/drawing/2008/diagram"><d:spTree><d:nvGrpSpPr><d:cNvPr id="2" name="G"/><d:cNvGrpSpPr/><d:nvPr/></d:nvGrpSpPr></d:spTree></d:drawing>"#,
+        )
+        .unwrap();
+        assert_eq!(empty.presentation_shapes(|| 1).unwrap().len(), 0);
+    }
 }

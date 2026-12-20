@@ -31048,6 +31048,15 @@ fn render_part_diagram_resources(
                 rel_types::DIAGRAM_COLORS,
                 CT_DiagramColorsDefinition::from_xml,
             )),
+            drawing: relationships.drawing.as_ref().map(|relationship_id| {
+                diagram_part_result(resolve_diagram_part(
+                    package,
+                    source_part,
+                    relationship_id,
+                    rel_types::DIAGRAM_DRAWING,
+                    CT_DiagramDrawing::from_xml,
+                ))
+            }),
         };
         resources
             .entry(relationships.data.clone())
