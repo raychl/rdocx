@@ -4960,7 +4960,8 @@ impl Presentation {
     /// Resolves and lays out the current presentation with deterministic fonts.
     #[cfg(feature = "render")]
     pub fn render_deterministic(&self) -> Result<(RenderInput, LayoutResult)> {
-        assemble_render_input(&self.staged_package(false)?, &[])
+        let package = self.staged_package(true)?;
+        assemble_render_input(&package, &[], Some(&self.slides))
     }
 
     /// Resolve and lay out caller fonts over deterministic bundled fallback.
@@ -4969,7 +4970,12 @@ impl Presentation {
         &self,
         font_files: &[(&str, &[u8])],
     ) -> Result<(RenderInput, LayoutResult)> {
-        assemble_render_input(&self.staged_package(false)?, &caller_font_files(font_files))
+        let package = self.staged_package(true)?;
+        assemble_render_input(
+            &package,
+            &caller_font_files(font_files),
+            Some(&self.slides),
+        )
     }
 
     /// Encodes selected slides from one caller-font layout, retaining owned diagnostics.
@@ -27544,8 +27550,10 @@ fn caller_font_files(font_files: &[(&str, &[u8])]) -> Vec<oxml_layout::FontFile>
 fn assemble_render_input(
     package: &OpcPackage,
     font_files: &[oxml_layout::FontFile],
+    slide_records: Option<&[Arc<SlideRecord>]>,
 ) -> Result<(RenderInput, LayoutResult)> {
-    let assembly = prepare_render_context(package, false, font_files)?;
+    let assembly =
+        prepare_render_context_with_slide_records(package, false, font_files, slide_records)?;
     Ok((assembly.input, assembly.layout))
 }
 
@@ -30312,6 +30320,21 @@ fn prepare_render_context(
     collect_media_diagnostics: bool,
     font_files: &[oxml_layout::FontFile],
 ) -> Result<PreparedRenderAssembly> {
+    prepare_render_context_with_slide_records(
+        package,
+        collect_media_diagnostics,
+        font_files,
+        None,
+    )
+}
+
+#[cfg(feature = "render")]
+fn prepare_render_context_with_slide_records(
+    package: &OpcPackage,
+    collect_media_diagnostics: bool,
+    font_files: &[oxml_layout::FontFile],
+    slide_records: Option<&[Arc<SlideRecord>]>,
+) -> Result<PreparedRenderAssembly> {
     #[cfg(test)]
     PREPARED_RENDER_ASSEMBLY_COUNT.with(|count| count.set(count.get() + 1));
     let presentation_part = package
@@ -30336,6 +30359,9 @@ fn prepare_render_context(
 
     let mut media = HashMap::new();
     let mut media_validation_cache = MediaValidationCache::new();
+    let mut layout_models: HashMap<String, CT_SlideLayout> = HashMap::new();
+    let mut master_models: HashMap<String, CT_SlideMaster> = HashMap::new();
+    let mut theme_models: HashMap<String, CT_OfficeStyleSheet> = HashMap::new();
     #[cfg(test)]
     PREPARED_MEDIA_ASSEMBLY_COUNT.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
@@ -30359,28 +30385,56 @@ fn prepare_render_context(
         let layout_part = render_related_part(package, &slide_part, rel_types::SLIDE_LAYOUT)?;
         let master_part = render_related_part(package, &layout_part, rel_types::SLIDE_MASTER)?;
         let theme_part = render_related_part(package, &master_part, rel_types::THEME)?;
-        let mut slide =
-            CT_Slide::from_xml(required_part(package, None, &slide_part)?).map_err(|error| {
-                Error::MalformedPart {
-                    part_name: slide_part.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-        let mut layout = CT_SlideLayout::from_xml(required_part(package, None, &layout_part)?)
-            .map_err(|error| Error::MalformedPart {
-                part_name: layout_part.clone(),
-                message: error.to_string(),
-            })?;
-        let mut master = CT_SlideMaster::from_xml(required_part(package, None, &master_part)?)
-            .map_err(|error| Error::MalformedPart {
-                part_name: master_part.clone(),
-                message: error.to_string(),
-            })?;
-        let theme = CT_OfficeStyleSheet::from_xml(required_part(package, None, &theme_part)?)
-            .map_err(|error| Error::MalformedPart {
-                part_name: theme_part.clone(),
-                message: error.to_string(),
-            })?;
+        let mut slide = match slide_records
+            .and_then(|records| records.iter().find(|record| record.part_name == slide_part))
+        {
+            Some(record) => record.slide.clone(),
+            None => {
+                CT_Slide::from_xml(required_part(package, None, &slide_part)?).map_err(|error| {
+                    Error::MalformedPart {
+                        part_name: slide_part.clone(),
+                        message: error.to_string(),
+                    }
+                })?
+            }
+        };
+        let mut layout = match layout_models.get(&layout_part) {
+            Some(model) => model.clone(),
+            None => {
+                let model = CT_SlideLayout::from_xml(required_part(package, None, &layout_part)?)
+                    .map_err(|error| Error::MalformedPart {
+                        part_name: layout_part.clone(),
+                        message: error.to_string(),
+                    })?;
+                layout_models.insert(layout_part.clone(), model.clone());
+                model
+            }
+        };
+        let mut master = match master_models.get(&master_part) {
+            Some(model) => model.clone(),
+            None => {
+                let model = CT_SlideMaster::from_xml(required_part(package, None, &master_part)?)
+                    .map_err(|error| Error::MalformedPart {
+                        part_name: master_part.clone(),
+                        message: error.to_string(),
+                    })?;
+                master_models.insert(master_part.clone(), model.clone());
+                model
+            }
+        };
+        let theme = match theme_models.get(&theme_part) {
+            Some(model) => model.clone(),
+            None => {
+                let model =
+                    CT_OfficeStyleSheet::from_xml(required_part(package, None, &theme_part)?)
+                        .map_err(|error| Error::MalformedPart {
+                            part_name: theme_part.clone(),
+                            message: error.to_string(),
+                        })?;
+                theme_models.insert(theme_part.clone(), model.clone());
+                model
+            }
+        };
         let (slide_media, slide_media_failures, slide_hyperlinks, slide_charts, slide_diagrams) =
             render_scoped_resources(
                 package,
