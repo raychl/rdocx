@@ -1,6 +1,27 @@
 //! Format-neutral layout output and font primitives.
 
+#[cfg(feature = "bundled-fonts")]
 pub mod bundled_fonts;
+#[cfg(not(feature = "bundled-fonts"))]
+pub mod bundled_fonts {
+    //! 裁剪构建占位：不内嵌回退字体，字体完全由调用方/系统提供。
+
+    pub fn bundled_font_data() -> Vec<(&'static str, &'static [u8])> {
+        Vec::new()
+    }
+
+    pub(crate) fn register_bundled_faces(_db: &mut fontdb::Database) {}
+
+    pub(crate) fn registered_bundled_ordinal(
+        _source: &std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Option<usize> {
+        None
+    }
+
+    pub(crate) fn bundled_font_source(_ordinal: usize) -> Option<std::sync::Arc<[u8]>> {
+        None
+    }
+}
 pub mod error;
 pub mod font;
 pub mod line;

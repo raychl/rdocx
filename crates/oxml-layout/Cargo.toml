@@ -24,8 +24,11 @@ shared-version = "incubating"
 tag-name = "rpptx-v{{version}}"
 
 [features]
-default = ["system-fonts"]
+default = ["system-fonts", "bundled-fonts"]
 system-fonts = ["fontdb/fs", "fontdb/fontconfig"]
+# 32 个内置回退字体（Carlito/Caladea/Gelasio/Selawik/Liberation/Noto 子集，zlib 约 4.8MB）。
+# 关闭后不内嵌任何回退字体字节（体积裁剪构建），字体完全由调用方/系统提供。
+bundled-fonts = []
 
 [dependencies]
 thiserror = { workspace = true }

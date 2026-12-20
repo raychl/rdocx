@@ -27,13 +27,14 @@ digital-signatures = ["oxml-opc/digital-signatures"]
 parallel = ["oxml-pdf?/parallel"]
 render = [
     "dep:jpeg-encoder",
-    "dep:lopdf",
-    "lopdf/wasm_js",
     "dep:miniz_oxide",
     "dep:oxml-pdf",
     "dep:rpptx-layout",
     "dep:rpptx-render",
 ]
+# PDF 页导入（Presentation::from_pdf_bytes / PdfImport*）；依赖 lopdf。
+# 从 `render` 拆出：只需 PPTX 预览光栅化/PDF 导出的调用方无需链接 lopdf。
+pdf-import = ["render", "dep:lopdf", "lopdf/wasm_js"]
 system-fonts = ["oxml-layout/system-fonts", "rpptx-render?/system-fonts"]
 
 [dependencies]
@@ -62,6 +63,7 @@ tiff.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+lopdf = { workspace = true, features = ["wasm_js"] }
 miniz_oxide.workspace = true
 oxml-drawing.workspace = true
 oxml-layout.workspace = true

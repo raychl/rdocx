@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicU64;
 
 const F224_BROWSER_SSIM_FLOOR: f64 = 0.95;
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 const F225_PDF_SSIM_FLOOR: f64 = 0.995;
 
 #[test]
@@ -1195,7 +1195,7 @@ fn f224_browser_gate_accepts(
         && ssim >= F224_BROWSER_SSIM_FLOOR
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn f225_pdf_gate_accepts(
     geometry_matches: bool,
     text_matches: bool,
@@ -1252,7 +1252,7 @@ fn html_public_import_saves_reopens_and_remains_editable() {
     );
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn source_built_pdf_for_import() -> Vec<u8> {
     use lopdf::content::{Content, Operation};
     use lopdf::{Document, Object, Stream, dictionary};
@@ -1405,7 +1405,7 @@ fn source_built_pdf_for_import() -> Vec<u8> {
     bytes
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn pdf_source_with_uri(source: &[u8], uri: &str) -> Vec<u8> {
     use lopdf::{Document, Object};
 
@@ -1423,7 +1423,7 @@ fn pdf_source_with_uri(source: &[u8], uri: &str) -> Vec<u8> {
     bytes
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn f225_actual_link_matches(presentation: &rpptx::Presentation, expected: &str) -> bool {
     let bytes = presentation.to_bytes().unwrap();
     let package = OpcPackage::from_reader(Cursor::new(bytes)).unwrap();
@@ -1438,7 +1438,7 @@ fn f225_actual_link_matches(presentation: &rpptx::Presentation, expected: &str) 
         })
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn f225_first_shape_x_points(presentation: &rpptx::Presentation) -> f64 {
     let bytes = presentation.to_bytes().unwrap();
     let package = OpcPackage::from_reader(Cursor::new(bytes)).unwrap();
@@ -1449,7 +1449,7 @@ fn f225_first_shape_x_points(presentation: &rpptx::Presentation) -> f64 {
     offset.split('"').next().unwrap().parse::<f64>().unwrap() / 12_700.0
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn f225_first_image_x_points(presentation: &rpptx::Presentation) -> f64 {
     let bytes = presentation.to_bytes().unwrap();
     let package = OpcPackage::from_reader(Cursor::new(bytes)).unwrap();
@@ -1462,14 +1462,14 @@ fn f225_first_image_x_points(presentation: &rpptx::Presentation) -> f64 {
     offset.split('"').next().unwrap().parse::<f64>().unwrap() / 12_700.0
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn f225_render_png(presentation: &rpptx::Presentation) -> Vec<u8> {
     let (_, layout) = presentation.render_deterministic().unwrap();
     oxml_pdf::render_page_to_png(&layout, 0, 150.0).unwrap()
 }
 
 #[test]
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn both_pdf_import_modes_publish_valid_reopenable_presentations() {
     let source = source_built_pdf_for_import();
     for mode in [
@@ -1526,7 +1526,7 @@ fn both_pdf_import_modes_publish_valid_reopenable_presentations() {
 }
 
 #[test]
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 #[ignore = "requires Poppler 26.01.0"]
 fn pdf_page_import_matches_pinned_poppler_geometry_pixels_text_and_links() {
     let version = Command::new("pdfinfo").arg("-v").output().unwrap();
@@ -1638,7 +1638,7 @@ fn pdf_page_import_matches_pinned_poppler_geometry_pixels_text_and_links() {
 }
 
 #[test]
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 fn pdf_import_differential_rejects_geometry_text_link_and_pixel_perturbations() {
     let source = source_built_pdf_for_import();
     let imported =

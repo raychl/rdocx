@@ -156,7 +156,7 @@ mod diagram;
 mod html;
 #[cfg(feature = "default-template")]
 mod odp;
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 mod pdf;
 #[cfg(feature = "render")]
 pub use animation::{
@@ -168,7 +168,7 @@ pub use html::{HtmlDiagnostic, HtmlImageResource, HtmlReadResult};
 pub use html::{PresentationTextExport, PresentationTextExportOptions};
 #[cfg(feature = "default-template")]
 pub use odp::{OdpDiagnostic, OdpReadResult, OdpWriteResult};
-#[cfg(feature = "render")]
+#[cfg(feature = "pdf-import")]
 pub use pdf::{PdfImportDiagnostic, PdfImportLimits, PdfImportMode, PdfImportResult};
 
 #[cfg(any(feature = "default-template", feature = "render"))]
@@ -884,7 +884,7 @@ pub enum Error {
     #[error("PDF conformance error: {0}")]
     Pdf(#[from] oxml_pdf::PdfError),
 
-    #[cfg(feature = "render")]
+    #[cfg(feature = "pdf-import")]
     #[error("PDF import error on page {page:?} at operation {offset:?}: {message}")]
     PdfImport {
         page: Option<u32>,
