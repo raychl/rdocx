@@ -187,6 +187,9 @@ fn merge_paragraph(effective: &mut EffectiveTextProperties, source: &CT_TextPara
     if source.right_to_left.is_some() {
         effective.paragraph.right_to_left = source.right_to_left;
     }
+    if source.hanging_punctuation.is_some() {
+        effective.paragraph.hanging_punctuation = source.hanging_punctuation;
+    }
     if source.line_spacing.is_some() {
         effective.paragraph.line_spacing = source.line_spacing.clone();
     }

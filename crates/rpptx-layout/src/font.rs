@@ -32,6 +32,51 @@ impl ResolveCtx<'_> {
             .unwrap_or(base)
             .clone()
     }
+
+    /// Resolves a theme typeface token in the East Asian font slot.
+    ///
+    /// WPS writes the Latin token (`+mn-lt`, `+mj-lt`) into `<a:ea>` as well as
+    /// the proper (`+mn-ea`, `+mj-ea`). Into either slot the token names the
+    /// same collection: its `ea` face wins, and an empty `ea` face falls back
+    /// to the supplemental face for the script of the run's language, then to
+    /// that collection's Latin face. Ordinary faces pass through unchanged.
+    pub fn resolve_east_asian_typeface(&self, typeface: &str, language: Option<&str>) -> String {
+        let scheme = &self.theme.theme_elements.font_scheme;
+        let collection = match typeface {
+            "+mj-lt" | "+mj-ea" => &scheme.major_font,
+            "+mn-lt" | "+mn-ea" => &scheme.minor_font,
+            _ => return typeface.to_owned(),
+        };
+        if !collection.east_asian.typeface.is_empty() {
+            return collection.east_asian.typeface.clone();
+        }
+        let script = language.and_then(script_for_language);
+        supplemental_typeface(collection, script)
+            .unwrap_or(&collection.latin.typeface)
+            .clone()
+    }
+}
+
+/// Maps a run language tag to the ISO 15924 script its East Asian face uses.
+fn script_for_language(language: &str) -> Option<&'static str> {
+    let mut parts = language.split(['-', '_']);
+    let primary = parts.next()?.to_ascii_lowercase();
+    let subtags: Vec<String> = parts.map(|part| part.to_ascii_lowercase()).collect();
+    match primary.as_str() {
+        "zh" => Some(
+            if subtags
+                .iter()
+                .any(|subtag| matches!(subtag.as_str(), "hant" | "tw" | "hk" | "mo"))
+            {
+                "Hant"
+            } else {
+                "Hans"
+            },
+        ),
+        "ja" => Some("Jpan"),
+        "ko" => Some("Hang"),
+        _ => None,
+    }
 }
 
 fn supplemental_typeface<'a>(
@@ -116,6 +161,40 @@ mod tests {
         assert_eq!(context.resolve_typeface("Arial", Some("Jpan")), "Arial");
         assert_eq!(context.resolve_typeface("+mn-zz", Some("Jpan")), "+mn-zz");
         assert_eq!(context.resolve_typeface("+future", None), "+future");
+    }
+
+    #[test]
+    fn east_asian_latin_tokens_select_the_supplemental_script_face() {
+        let fixture = Fixture::new();
+        let context = fixture.context();
+
+        // The theme's `ea` face is empty, so the run language picks the face.
+        assert_eq!(
+            context.resolve_east_asian_typeface("+mn-lt", Some("zh-CN")),
+            "等线"
+        );
+        assert_eq!(
+            context.resolve_east_asian_typeface("+mn-lt", Some("zh-TW")),
+            "新細明體"
+        );
+        assert_eq!(
+            context.resolve_east_asian_typeface("+mn-lt", Some("ja-JP")),
+            "游ゴシック"
+        );
+        assert_eq!(
+            context.resolve_east_asian_typeface("+mn-lt", Some("ko-KR")),
+            "맑은 고딕"
+        );
+        // `+mn-ea` names the same collection; no language falls back to Latin.
+        assert_eq!(context.resolve_east_asian_typeface("+mn-ea", None), "Aptos");
+        assert_eq!(
+            context.resolve_east_asian_typeface("+mj-lt", None),
+            "Aptos Display"
+        );
+        assert_eq!(
+            context.resolve_east_asian_typeface("Arial", Some("zh-CN")),
+            "Arial"
+        );
     }
 
     #[test]

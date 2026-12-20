@@ -141,6 +141,7 @@ pub(crate) fn line_break_params(
         wrap: true,
         default_tab_interval_pt: default_tab_interval_pt(default_tab_stop),
         clamp_tabs_past_margin: false,
+        hanging_punctuation: false,
     }
 }
 
@@ -745,6 +746,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }
     }
 
@@ -828,6 +830,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }];
         let properties = CT_PPr {
             line_spacing: Some(Twips(480)),
@@ -852,6 +855,7 @@ mod tests {
             available_width: 400.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         for (spacing, rule, expected) in [
             (None, None, 12.0),

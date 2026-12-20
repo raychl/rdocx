@@ -19,6 +19,7 @@ use oxml_layout::{
     PageFrame, Paint, Path as LayoutPath, PathCommand, PathElement, Point, PositionedElement, Rect,
     Stroke, Transform,
 };
+use rpptx_oxml::shape_tree::PDF_AFFINE_TEXT_NAME_PREFIX;
 
 use super::*;
 
@@ -1937,6 +1938,9 @@ impl Importer<'_> {
                             })?);
                         properties.fill = Some(solid_fill(*color)?);
                         run.set_properties(properties);
+                    }
+                    if let Some(id) = shape.non_visual_id() {
+                        shape.set_name(&format!("{PDF_AFFINE_TEXT_NAME_PREFIX}{id}"))?;
                     }
                     let _ = shape;
                     wrap_last_shape_in_affine_group(

@@ -1543,7 +1543,14 @@ impl<'a> ResolveCtx<'a> {
             .and_then(|effects| effects.outer_shadow.as_ref())
             .map(|shadow| self.concrete_shadow(shadow))
             .transpose()?;
-        let transparent_text_only = shape.text_body.is_some()
+        // A plain page group scales child bounds without scaling glyph
+        // outlines. PDF affine projection instead lays text out in child
+        // coordinates and carries the affine map in the group transform.
+        let pdf_affine_text = shape.non_visual_name().is_some_and(|name| {
+            name.starts_with(rpptx_oxml::shape_tree::PDF_AFFINE_TEXT_NAME_PREFIX)
+        });
+        let transparent_text_only = pdf_affine_text
+            && shape.text_body.is_some()
             && fill.is_none()
             && image_fill.is_none()
             && fill_unsupported.is_none()
@@ -2555,6 +2562,7 @@ impl ResolveCtx<'_> {
                 line_spacing: resolved_text_spacing(paragraph_properties.line_spacing.as_ref()),
                 space_before: resolved_text_spacing(paragraph_properties.space_before.as_ref()),
                 space_after: resolved_text_spacing(paragraph_properties.space_after.as_ref()),
+                hanging_punctuation: paragraph_properties.hanging_punctuation.unwrap_or(false),
                 bullet: paragraph_properties
                     .bullet
                     .as_ref()
@@ -2602,6 +2610,10 @@ impl ResolveCtx<'_> {
             .map(|fill| self.concrete_fill(fill, (1.0, 1.0)))
             .transpose()?
             .and_then(|(paint, _)| paint);
+        let east_asian_typeface = effective
+            .east_asian
+            .as_ref()
+            .map(|font| self.resolve_east_asian_typeface(&font.typeface, language.as_deref()));
         Ok(ResolvedRunStyle {
             font_size: effective.font_size.map(|size| f64::from(size) / 100.0),
             bold: effective.bold.unwrap_or(false),
@@ -2627,10 +2639,7 @@ impl ResolveCtx<'_> {
                 .latin
                 .as_ref()
                 .map(|font| self.resolve_typeface(&font.typeface, None)),
-            east_asian_typeface: effective
-                .east_asian
-                .as_ref()
-                .map(|font| self.resolve_typeface(&font.typeface, None)),
+            east_asian_typeface,
             complex_script_typeface: effective
                 .complex_script
                 .as_ref()
@@ -3548,6 +3557,7 @@ if field.text.is_none()
                     line_spacing: resolved_text_spacing(paragraph_properties.line_spacing.as_ref()),
                     space_before: resolved_text_spacing(paragraph_properties.space_before.as_ref()),
                     space_after: resolved_text_spacing(paragraph_properties.space_after.as_ref()),
+                    hanging_punctuation: paragraph_properties.hanging_punctuation.unwrap_or(false),
                     bullet: paragraph_properties
                         .bullet
                         .as_ref()
@@ -8083,12 +8093,33 @@ mod tests {
             line_spacing: None,
             space_before: None,
             space_after: None,
+            hanging_punctuation: false,
             bullet: None,
             end_style: ResolvedRunStyle::default(),
             runs: Vec::new(),
         };
 
         assert_eq!(paragraph, ResolvedParagraph::default());
+    }
+
+    #[test]
+    fn hanging_punct_paragraph_property_reaches_resolved_paragraph() {
+        let shape = shape_with_details(
+            None,
+            None,
+            &transform(0),
+            Some(
+                r#"<a:bodyPr/><a:p><a:pPr hangingPunct="1"/><a:r><a:t>a，</a:t></a:r></a:p><a:p><a:r><a:t>b</a:t></a:r></a:p>"#,
+            ),
+        );
+        let fixture = Fixture::new(&shape, "", "");
+
+        let resolved = fixture.context().resolve_slide((720.0, 540.0)).unwrap();
+        let ResolvedContent::Text(body) = &resolved.shapes[0].content else {
+            panic!("expected text");
+        };
+        assert!(body.paragraphs[0].hanging_punctuation);
+        assert!(!body.paragraphs[1].hanging_punctuation);
     }
 
     #[test]

@@ -2743,6 +2743,8 @@ pub struct CT_TextParagraphProperties {
     pub indent: Option<i32>,
     pub alignment: Option<TextAlignment>,
     pub right_to_left: Option<bool>,
+    /// `hangingPunct`: trailing East Asian punctuation may hang past the margin.
+    pub hanging_punctuation: Option<bool>,
     pub line_spacing: Option<TextSpacing>,
     pub space_before: Option<TextSpacing>,
     pub space_after: Option<TextSpacing>,
@@ -2764,6 +2766,7 @@ impl PartialEq for CT_TextParagraphProperties {
             && self.indent == other.indent
             && self.alignment == other.alignment
             && self.right_to_left == other.right_to_left
+            && self.hanging_punctuation == other.hanging_punctuation
             && self.line_spacing == other.line_spacing
             && self.space_before == other.space_before
             && self.space_after == other.space_after
@@ -2875,13 +2878,22 @@ impl CT_TextParagraphProperties {
             indent: parse_optional_i32(start, b"indent", -MAX_TEXT_MARGIN, MAX_TEXT_MARGIN)?,
             alignment: parse_optional_enum(start, b"algn", TextAlignment::parse)?,
             right_to_left: parse_optional_bool(start, b"rtl")?,
+            hanging_punctuation: parse_optional_bool(start, b"hangingPunct")?,
             source_attributes: text_attribute_tokens(start)?,
             source_tag: std::str::from_utf8(start.name().as_ref())
                 .map_err(OxmlError::from)?
                 .to_owned(),
             raw_attributes: capture_raw_attributes(
                 start,
-                &[b"marL", b"marR", b"lvl", b"indent", b"algn"],
+                &[
+                    b"marL",
+                    b"marR",
+                    b"lvl",
+                    b"indent",
+                    b"algn",
+                    b"rtl",
+                    b"hangingPunct",
+                ],
             )?,
             ..Self::default()
         })
@@ -3044,14 +3056,23 @@ impl CT_TextParagraphProperties {
             start.push_attribute(("algn", value.as_str()));
         }
         push_optional_bool(&mut start, "rtl", self.right_to_left);
+        push_optional_bool(&mut start, "hangingPunct", self.hanging_punctuation);
         if self.source_attributes.is_empty() {
             for (name, value) in &self.raw_attributes {
-                if name != "rtl" {
+                if name != "rtl" && name != "hangingPunct" {
                     start.push_attribute((name.as_str(), value.as_str()));
                 }
             }
         } else {
-            let modeled = ["marL", "marR", "lvl", "indent", "algn", "rtl"];
+            let modeled = [
+                "marL",
+                "marR",
+                "lvl",
+                "indent",
+                "algn",
+                "rtl",
+                "hangingPunct",
+            ];
             let preserved: Vec<String> = self
                 .source_attributes
                 .iter()
@@ -4745,6 +4766,29 @@ mod tests {
         let serialized = String::from_utf8(changed.to_xml().unwrap()).unwrap();
         assert!(serialized.contains("rtl=\"0\""), "{serialized}");
         assert!(!serialized.contains("rtl=\"1\""), "{serialized}");
+    }
+
+    #[test]
+    fn drawingml_hanging_punct_attribute_becomes_typed() {
+        let parsed = CT_TextParagraphProperties::from_xml(
+            br#"<q:pPr xmlns:q="http://schemas.openxmlformats.org/drawingml/2006/main" marL="0" hangingPunct="1"/>"#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.hanging_punctuation, Some(true));
+        let serialized = String::from_utf8(parsed.to_xml().unwrap()).unwrap();
+        assert!(serialized.contains("hangingPunct=\"1\""), "{serialized}");
+        assert_eq!(
+            serialized.matches("hangingPunct").count(),
+            1,
+            "{serialized}"
+        );
+
+        let missing = CT_TextParagraphProperties::from_xml(
+            br#"<q:pPr xmlns:q="http://schemas.openxmlformats.org/drawingml/2006/main" marL="0"/>"#,
+        )
+        .unwrap();
+        assert_eq!(missing.hanging_punctuation, None);
     }
 
     #[test]

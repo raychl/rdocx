@@ -2878,6 +2878,7 @@ mod tests {
                     available_width: 468.0,
                     is_last: false,
                     forced_break_after: None,
+                    hanging_punctuation_width: 0.0,
                 },
                 LayoutLine {
                     items: vec![],
@@ -2890,6 +2891,7 @@ mod tests {
                     available_width: 468.0,
                     is_last: true,
                     forced_break_after: None,
+                    hanging_punctuation_width: 0.0,
                 },
             ],
             space_before: 6.0,

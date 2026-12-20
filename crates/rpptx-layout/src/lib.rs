@@ -352,6 +352,9 @@ pub struct ResolvedParagraph {
     pub line_spacing: Option<ResolvedTextSpacing>,
     pub space_before: Option<ResolvedTextSpacing>,
     pub space_after: Option<ResolvedTextSpacing>,
+    /// `a:pPr/@hangingPunct`: trailing East Asian punctuation may hang past
+    /// the line end instead of wrapping.
+    pub hanging_punctuation: bool,
     pub bullet: Option<ResolvedBullet>,
     pub end_style: ResolvedRunStyle,
     pub runs: Vec<ResolvedTextRun>,

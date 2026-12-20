@@ -1144,7 +1144,8 @@ fn hanging_widths(line: &LayoutLine) -> (f64, f64) {
     let right = line.items[line.items.len() - end..]
         .iter()
         .map(LineItem::width)
-        .sum();
+        .sum::<f64>()
+        + line.hanging_punctuation_width;
     (left, right)
 }
 
@@ -1347,6 +1348,7 @@ fn line_break_params(
         // half-inch default this field replaced.
         default_tab_interval_pt: 36.0,
         clamp_tabs_past_margin: false,
+        hanging_punctuation: paragraph.hanging_punctuation,
     }
 }
 
@@ -2741,6 +2743,7 @@ mod tests {
             available_width: 100.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let mut elements = Vec::new();
 
@@ -3242,6 +3245,7 @@ mod tests {
             available_width: 80.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
 
         for (alignment, expected_x) in [
@@ -3289,6 +3293,7 @@ mod tests {
             available_width: 45.0,
             is_last: false,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let mut elements = Vec::new();
         let (_, width) = emit_line_items(
@@ -3344,6 +3349,7 @@ mod tests {
             available_width,
             is_last: false,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let mut elements = Vec::new();
 

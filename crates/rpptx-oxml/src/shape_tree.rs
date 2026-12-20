@@ -35,6 +35,10 @@ type RawAttributes = Vec<(String, String)>;
 /// The theme references python-pptx writes for a new autoshape.
 const DEFAULT_STYLE: &str = r#"<p:style><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="2"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#;
 
+/// Name prefix of a textbox whose affine PDF projection stores its glyph scale
+/// in the wrapping group transform rather than in its layout bounds.
+pub const PDF_AFFINE_TEXT_NAME_PREFIX: &str = "PDF affine text ";
+
 /// One shape-tree child in document and z-order.
 // The public PresentationML model intentionally stores CT_Picture directly.
 #[allow(clippy::large_enum_variant)]
@@ -1387,7 +1391,8 @@ impl CT_Shape {
         non_visual_drawing_id(&self.raw.non_visual_drawing_properties)
     }
 
-    pub(crate) fn non_visual_name(&self) -> Option<&str> {
+    /// Returns the decoded producer-facing non-visual shape name.
+    pub fn non_visual_name(&self) -> Option<&str> {
         self.raw.non_visual_name.as_deref()
     }
 

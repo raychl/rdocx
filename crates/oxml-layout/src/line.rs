@@ -268,6 +268,10 @@ pub struct LayoutLine {
     pub is_last: bool,
     /// The explicit break that ended this line, when present.
     pub forced_break_after: Option<ForcedBreakKind>,
+    /// Width of East Asian punctuation hanging past the line end, when the
+    /// line overflowed only by that punctuation. Alignment leaves it out of
+    /// the ink width, like hanging trailing spaces.
+    pub hanging_punctuation_width: f64,
 }
 
 impl LayoutLine {
@@ -380,6 +384,10 @@ pub struct LineBreakParams {
     /// is 15. Earlier versions keep such a stop, and the text after a stop at
     /// or past the margin then runs on past it, which `false` gives.
     pub clamp_tabs_past_margin: bool,
+    /// Whether a closing East Asian punctuation mark at the end of a line may
+    /// hang past the line's remaining width instead of wrapping to the next
+    /// line (`a:pPr/@hangingPunct` in DrawingML).
+    pub hanging_punctuation: bool,
 }
 
 impl Default for LineBreakParams {
@@ -398,6 +406,7 @@ impl Default for LineBreakParams {
             wrap: true,
             default_tab_interval_pt: 36.0,
             clamp_tabs_past_margin: false,
+            hanging_punctuation: false,
         }
     }
 }
@@ -488,7 +497,7 @@ fn push_layout_line(
     for (item, input) in line.opaque_origins.drain(..) {
         origins.push((lines.len(), item, input));
     }
-    lines.push(line.break_line(params, fm, is_last, forced));
+    lines.push(line.break_line(params, fm, is_last, forced)?);
     Ok(())
 }
 
@@ -514,6 +523,7 @@ fn break_into_lines_recorded(
                 available_width: line_width_at(params, 0, true),
                 is_last: true,
                 forced_break_after: None,
+                hanging_punctuation_width: 0.0,
             }],
             Vec::new(),
         ));
@@ -569,11 +579,17 @@ fn break_into_lines_recorded(
                 line.push_tab(tab, fm, font_ctx);
             }
             BreakableSegment::Items(seg_items, seg_origins) => {
+                let width = line.width_with(&seg_items, fm)?;
+                let hanging = hanging_space_width(&seg_items, fm)?
+                    + if params.hanging_punctuation {
+                        hanging_punctuation_width(&seg_items, fm)?
+                    } else {
+                        0.0
+                    };
                 if params.wrap
                     && !line.items.is_empty()
-                    && line.width_with(&seg_items, fm)? > line.limit + 0.01
-                    && line.width_with(&seg_items, fm)? - hanging_space_width(&seg_items, fm)?
-                        > line.limit + 0.01
+                    && width > line.limit + 0.01
+                    && width - hanging > line.limit + 0.01
                 {
                     push_layout_line(&mut lines, &mut origins, &mut line, params, fm, false, None)?;
                 }
@@ -1032,12 +1048,18 @@ impl LineState {
         fm: &FontManager,
         is_last: bool,
         forced_break_after: Option<ForcedBreakKind>,
-    ) -> LayoutLine {
+    ) -> Result<LayoutLine> {
         self.settle_tab(fm);
         let next = LineState::new(params, self.index + 1, false);
         let line = std::mem::replace(self, next);
         let line_gap = effective_line_gap(line.ascent, line.descent, line.natural_height);
-        LayoutLine {
+        let hanging_punctuation_width =
+            if params.hanging_punctuation && line.width > line.available + 0.01 {
+                line_hanging_punctuation_width(&line.items, fm)?
+            } else {
+                0.0
+            };
+        Ok(LayoutLine {
             height: compute_line_height(
                 line.ascent,
                 line.descent,
@@ -1054,7 +1076,8 @@ impl LineState {
             available_width: line.available,
             is_last,
             forced_break_after,
-        }
+            hanging_punctuation_width,
+        })
     }
 }
 
@@ -2098,6 +2121,111 @@ fn hanging_space_width(items: &[InlineItem], fm: &FontManager) -> Result<f64> {
             InlineItem::Text(segment) | InlineItem::HyphenatedText { segment, .. } => {
                 width += terminal_u0020_width(segment, fm)?;
                 if !is_space_run(&segment.text) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(width)
+}
+
+/// Whether a character is East Asian closing punctuation that may hang past
+/// the line end when `hangingPunct` is enabled.
+fn is_hanging_punctuation(character: char) -> bool {
+    matches!(
+        character,
+        '，' | '。'
+            | '、'
+            | '．'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '］'
+            | '｝'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〕'
+            | '〗'
+            | '”'
+            | '’'
+            | '…'
+    )
+}
+
+fn text_hanging_punctuation_width(segment: &TextSegment) -> f64 {
+    let trailing = segment
+        .text
+        .chars()
+        .rev()
+        .take_while(|character| is_hanging_punctuation(*character))
+        .count();
+    if trailing == 0 || segment.advances.len() < trailing {
+        return 0.0;
+    }
+    segment.advances[segment.advances.len() - trailing..]
+        .iter()
+        .sum()
+}
+
+/// Width of the hanging punctuation that ends a group of text items.
+fn hanging_punctuation_width(items: &[InlineItem], fm: &FontManager) -> Result<f64> {
+    let mut width = 0.0;
+    for item in items.iter().rev() {
+        match item {
+            InlineItem::MultilingualText(segment) => {
+                let trimmed = segment.text().trim_end_matches(is_hanging_punctuation);
+                if trimmed.len() == segment.text().len() {
+                    break;
+                }
+                width += segment.width() - fm.context_prefix_width(segment, trimmed.len())?;
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+            InlineItem::Text(segment) | InlineItem::HyphenatedText { segment, .. } => {
+                let hanging = text_hanging_punctuation_width(segment);
+                if hanging <= 0.0 {
+                    break;
+                }
+                width += hanging;
+                if !segment.text.chars().all(is_hanging_punctuation) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(width)
+}
+
+/// Width of the hanging punctuation that ends a laid-out line's last item.
+fn line_hanging_punctuation_width(items: &[LineItem], fm: &FontManager) -> Result<f64> {
+    let mut width = 0.0;
+    for item in items.iter().rev() {
+        match item {
+            LineItem::MultilingualText(segment) => {
+                let trimmed = segment.text().trim_end_matches(is_hanging_punctuation);
+                if trimmed.len() == segment.text().len() {
+                    break;
+                }
+                width += segment.width() - fm.context_prefix_width(segment, trimmed.len())?;
+                if !trimmed.is_empty() {
+                    break;
+                }
+            }
+            LineItem::Text(segment) => {
+                let hanging = text_hanging_punctuation_width(segment);
+                if hanging <= 0.0 {
+                    break;
+                }
+                width += hanging;
+                if !segment.text.chars().all(is_hanging_punctuation) {
                     break;
                 }
             }
@@ -3364,6 +3492,71 @@ mod tests {
     }
 
     #[test]
+    fn hanging_punctuation_lets_a_trailing_comma_pass_the_line_end() {
+        let mut fm = deterministic_font_manager();
+        let width_of = |fm: &mut FontManager, text: &str| -> f64 {
+            let segment = shaped_text_segment(fm, text, 0.0);
+            fm.shape_multilingual_text(segment, Some("zh-CN"), TextDirection::LeftToRight, false)
+                .unwrap()
+                .iter()
+                .map(|span| span.width())
+                .sum()
+        };
+        let segment = shaped_text_segment(&mut fm, "你好，世界", 0.0);
+        let rich = fm
+            .shape_multilingual_text(segment, Some("zh-CN"), TextDirection::LeftToRight, false)
+            .unwrap();
+        let items: Vec<InlineItem> = rich.into_iter().map(InlineItem::MultilingualText).collect();
+        let full = width_of(&mut fm, "你好，");
+        let without_comma = width_of(&mut fm, "你好");
+        let comma = full - without_comma;
+        let available_width = (full + without_comma) / 2.0;
+        let line_texts = |lines: &[LayoutLine]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    line.items
+                        .iter()
+                        .filter_map(|item| match item {
+                            LineItem::MultilingualText(span) => Some(span.text()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                })
+                .collect()
+        };
+
+        let plain = break_multilingual_into_lines(
+            &items,
+            &LineBreakParams {
+                available_width,
+                ..Default::default()
+            },
+            &fm,
+            TextDirection::LeftToRight,
+        )
+        .unwrap();
+        assert_eq!(line_texts(&plain)[0], "你");
+        assert_eq!(plain[0].hanging_punctuation_width, 0.0);
+
+        let hanging = break_multilingual_into_lines(
+            &items,
+            &LineBreakParams {
+                available_width,
+                hanging_punctuation: true,
+                ..Default::default()
+            },
+            &fm,
+            TextDirection::LeftToRight,
+        )
+        .unwrap();
+        assert_eq!(line_texts(&hanging), ["你好，", "世界"]);
+        assert!(hanging[0].width > available_width);
+        assert!((hanging[0].hanging_punctuation_width - comma).abs() < 0.001);
+        assert_eq!(hanging[1].hanging_punctuation_width, 0.0);
+    }
+
+    #[test]
     fn rich_lines_never_start_with_a_comma_a_space_or_a_hyphen() {
         let mut fm = deterministic_font_manager();
         let text = "Repainted in 3 weeks while still in service, or re-coated next spring";
@@ -3683,6 +3876,7 @@ mod tests {
             line_suffix_widths: Vec::new(),
             default_tab_interval_pt: 36.0,
             clamp_tabs_past_margin: false,
+            hanging_punctuation: false,
         };
         let _shaped = crate::ShapedText {
             glyph_ids: segment.glyph_ids.clone(),
@@ -4596,6 +4790,7 @@ mod tests {
             available_width: 100.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let below_natural = LayoutLine {
             height: 8.0,

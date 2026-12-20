@@ -8583,6 +8583,7 @@ pub(crate) fn story_table_rows(
                 available_width: table.table_width,
                 is_last: true,
                 forced_break_after: None,
+                hanging_punctuation_width: 0.0,
             };
             let paragraph = crate::block::build_paragraph_block(
                 vec![line],
@@ -9533,6 +9534,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }
     }
 
@@ -11156,6 +11158,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }
     }
 
@@ -11298,6 +11301,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let para = ParagraphBlock {
             anchored: Vec::new(),
@@ -11557,6 +11561,7 @@ mod tests {
             available_width: 468.0,
             is_last,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }
     }
 
@@ -11601,6 +11606,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let para = ParagraphBlock {
             anchored: Vec::new(),

@@ -28006,6 +28006,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         for rich_path in [false, true] {
             for object_height in [0.0_f64, 20.0] {
@@ -36366,6 +36367,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         }];
         let cell = |is_first_row: bool| table::TableCell {
             structure_id: None,
@@ -36612,6 +36614,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let mut paragraph = block::build_paragraph_block(
             vec![line],
@@ -36760,6 +36763,7 @@ mod tests {
             available_width: 468.0,
             is_last: true,
             forced_break_after: None,
+            hanging_punctuation_width: 0.0,
         };
         let paragraph = block::build_paragraph_block(
             vec![line],

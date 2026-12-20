@@ -24765,6 +24765,11 @@ impl<'a> ShapeMut<'a> {
         shape_kind(self.leaf())
     }
 
+    /// Returns the producer-facing non-visual shape id.
+    pub fn non_visual_id(&self) -> Option<u32> {
+        self.leaf().non_visual_id()
+    }
+
     /// Returns one immediate group child for in-place mutation.
     ///
     /// `mc:AlternateContent` fallback children remain a read-only projection.
