@@ -128,7 +128,7 @@ pub struct RgbPage {
 /// encoder, the PNG decoder and the intermediate byte array.
 pub fn render_page_to_rgb(layout: &LayoutResult, page_index: usize, dpi: f64) -> Option<RgbPage> {
     let page = layout.pages.get(page_index)?;
-    let mut images = RasterImageMemo::new();
+    let mut images = RasterImageMemo::new(&layout.fonts);
     let pixmap =
         render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images)?;
     let width = pixmap.width();
@@ -164,7 +164,7 @@ pub fn render_page_to_rgb(layout: &LayoutResult, page_index: usize, dpi: f64) ->
 /// * `dpi` - Dots per inch (72 = 1:1 with points, 150 = 2x, 300 = 4.17x)
 pub fn render_page_to_png(layout: &LayoutResult, page_index: usize, dpi: f64) -> Option<Vec<u8>> {
     let page = layout.pages.get(page_index)?;
-    let mut images = RasterImageMemo::new();
+    let mut images = RasterImageMemo::new(&layout.fonts);
     let pixmap =
         render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images)?;
     pixmap.encode_png().ok()
@@ -173,7 +173,7 @@ pub fn render_page_to_png(layout: &LayoutResult, page_index: usize, dpi: f64) ->
 /// Render all pages to PNG bytes.
 pub fn render_all_pages(layout: &LayoutResult, dpi: f64) -> Vec<Vec<u8>> {
     let window = crate::two_job_window();
-    let mut memo = RasterImageMemo::new();
+    let mut memo = RasterImageMemo::new(&layout.fonts);
     let mut images = Vec::new();
     let mut page_index = 0;
     while let Some(page) = layout.pages.get(page_index) {
@@ -254,7 +254,12 @@ fn legacy_png_pair<'a>(
                 #[cfg(test)]
                 let _probe = crate::fx305_install_worker(probe);
                 // A worker page owns a fresh memo dropped with its job.
-                legacy_png_job(layout, earlier + 1, dpi, &mut RasterImageMemo::new())
+                legacy_png_job(
+                    layout,
+                    earlier + 1,
+                    dpi,
+                    &mut RasterImageMemo::new(&layout.fonts),
+                )
             })
             .ok()?;
         let earlier = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -284,7 +289,7 @@ pub fn render_pages(
     options: RasterOptions,
 ) -> Result<RasterOutput, RasterError> {
     validate_request(layout, page_indices, options)?;
-    let mut memo = RasterImageMemo::new();
+    let mut memo = RasterImageMemo::new(&layout.fonts);
 
     match options.format {
         RasterFormat::Png { .. } | RasterFormat::Jpeg { .. } => {
@@ -397,7 +402,12 @@ fn page_image_pair<'a>(
                 #[cfg(test)]
                 let _probe = crate::fx305_install_worker(probe);
                 // A worker page owns a fresh memo dropped with its job.
-                page_image_job(layout, later, options, &mut RasterImageMemo::new())
+                page_image_job(
+                    layout,
+                    later,
+                    options,
+                    &mut RasterImageMemo::new(&layout.fonts),
+                )
             })
             .ok()?;
         let earlier = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -548,7 +558,7 @@ fn render_page_to_pixmap(
     fonts: &[oxml_layout::FontData],
     dpi: f64,
 ) -> Option<Pixmap> {
-    render_page_to_pixmap_with_background(page, fonts, dpi, false, &mut RasterImageMemo::new())
+    render_page_to_pixmap_with_background(page, fonts, dpi, false, &mut RasterImageMemo::new(fonts))
 }
 
 fn render_page_to_pixmap_with_background<'a>(
@@ -1696,8 +1706,12 @@ fn render_image<'a>(
 
 /// The current decode and RGBA conversion of one image, factored from its
 /// paint. A zero decoded dimension is refused after conversion, as before.
-fn prepare_image_pixmap(data: &[u8], route: crate::image::ImageDecodeRoute) -> Option<Pixmap> {
-    let decoded = crate::image::decode_selected_image(data, route)?;
+fn prepare_image_pixmap(
+    data: &[u8],
+    route: crate::image::ImageDecodeRoute,
+    fonts: &[oxml_layout::FontData],
+) -> Option<Pixmap> {
+    let decoded = crate::image::decode_selected_image(data, route, fonts)?;
 
     // Create a pixmap from the decoded image data
     let img_pixmap = if decoded.is_jpeg {
@@ -1745,6 +1759,7 @@ fn prepare_image_pixmap(data: &[u8], route: crate::image::ImageDecodeRoute) -> O
 /// stored and leaves the earlier success in place.
 struct RasterImageMemo<'a> {
     recent: Option<RasterImageEntry<'a>>,
+    fonts: &'a [oxml_layout::FontData],
 }
 
 struct RasterImageEntry<'a> {
@@ -1755,8 +1770,11 @@ struct RasterImageEntry<'a> {
 }
 
 impl<'a> RasterImageMemo<'a> {
-    fn new() -> Self {
-        Self { recent: None }
+    fn new(fonts: &'a [oxml_layout::FontData]) -> Self {
+        Self {
+            recent: None,
+            fonts,
+        }
     }
 
     fn image(&mut self, data: &'a Arc<[u8]>, content_type: &'a str) -> Option<Arc<Pixmap>> {
@@ -1770,7 +1788,7 @@ impl<'a> RasterImageMemo<'a> {
         }
         #[cfg(test)]
         fx301_raster_count(|counts| counts.preparations += 1);
-        let pixels = Arc::new(prepare_image_pixmap(data, route)?);
+        let pixels = Arc::new(prepare_image_pixmap(data, route, self.fonts)?);
         #[cfg(test)]
         fx301_raster_count(|counts| {
             counts.live_bytes += pixels.data().len();
@@ -3633,7 +3651,7 @@ mod tests {
             &[],
             72.0,
             true,
-            &mut super::RasterImageMemo::new(),
+            &mut super::RasterImageMemo::new(&[]),
         )
         .unwrap();
         // x18 is outside the child, inside its shadow and mask.

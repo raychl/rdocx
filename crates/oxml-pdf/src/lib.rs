@@ -8,6 +8,7 @@ mod font;
 mod image;
 pub mod raster;
 mod structure;
+mod wmf;
 mod writer;
 
 use oxml_layout::{FontId, LayoutResult, Rect};

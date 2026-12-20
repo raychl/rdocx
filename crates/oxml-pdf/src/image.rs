@@ -45,7 +45,15 @@ pub fn classify_image_draw(data: &[u8], content_type: &str) -> ImageDrawClass {
                 UnsupportedFormat { kind: "emf" }
             }
         }
-        Some(ImageFormat::Wmf) => UnsupportedFormat { kind: "wmf" },
+        Some(ImageFormat::Wmf) => {
+            // Classification holds no caller font data, so a metafile that
+            // draws only text has no eligible paint here and stays refused.
+            if crate::wmf::decode_wmf(data, &[]).is_some() {
+                Drawn
+            } else {
+                UnsupportedFormat { kind: "wmf" }
+            }
+        }
         Some(_) => NotThisDecoder,
         None => match content_type {
             "image/emf" | "image/x-emf" => UnsupportedFormat { kind: "emf" },
@@ -60,7 +68,16 @@ pub fn classify_image_draw(data: &[u8], content_type: &str) -> ImageDrawClass {
 /// JPEG images are passed through directly (the PDF viewer decodes them).
 /// PNG images are decoded to raw RGB/RGBA pixels.
 pub(crate) fn decode_image(data: &[u8], content_type: &str) -> Option<DecodedImage> {
-    decode_selected_image(data, image_decode_route(data, content_type))
+    decode_image_with_fonts(data, content_type, &[])
+}
+
+/// Decode image bytes, drawing metafile text from `fonts`.
+pub(crate) fn decode_image_with_fonts(
+    data: &[u8],
+    content_type: &str,
+    fonts: &[oxml_layout::FontData],
+) -> Option<DecodedImage> {
+    decode_selected_image(data, image_decode_route(data, content_type), fonts)
 }
 
 /// The backend decoder branch `decode_image` selects for these bytes and MIME.
@@ -70,10 +87,11 @@ pub(crate) enum ImageDecodeRoute {
     Jpeg,
     Tiff,
     Emf,
+    Wmf,
     Other,
 }
 
-/// Sniffed bytes override the declared MIME for PNG, JPEG, TIFF and EMF.
+/// Sniffed bytes override the declared MIME for PNG, JPEG, TIFF, EMF and WMF.
 /// Otherwise a case-sensitive jpeg/jpg or tiff/tif MIME selects that route.
 pub(crate) fn image_decode_route(data: &[u8], content_type: &str) -> ImageDecodeRoute {
     match ImageFormat::sniff(data) {
@@ -81,23 +99,30 @@ pub(crate) fn image_decode_route(data: &[u8], content_type: &str) -> ImageDecode
         Some(ImageFormat::Jpeg) => ImageDecodeRoute::Jpeg,
         Some(ImageFormat::Tiff) => ImageDecodeRoute::Tiff,
         Some(ImageFormat::Emf) => ImageDecodeRoute::Emf,
+        Some(ImageFormat::Wmf) => ImageDecodeRoute::Wmf,
         _ if content_type.contains("jpeg") || content_type.contains("jpg") => {
             ImageDecodeRoute::Jpeg
         }
         _ if content_type.contains("tiff") || content_type.contains("tif") => {
             ImageDecodeRoute::Tiff
         }
+        _ if content_type.contains("wmf") => ImageDecodeRoute::Wmf,
         _ => ImageDecodeRoute::Other,
     }
 }
 
 /// Run the complete decoder of one already selected route.
-pub(crate) fn decode_selected_image(data: &[u8], route: ImageDecodeRoute) -> Option<DecodedImage> {
+pub(crate) fn decode_selected_image(
+    data: &[u8],
+    route: ImageDecodeRoute,
+    fonts: &[oxml_layout::FontData],
+) -> Option<DecodedImage> {
     match route {
         ImageDecodeRoute::Png => decode_png(data),
         ImageDecodeRoute::Jpeg => decode_jpeg(data),
         ImageDecodeRoute::Tiff => decode_tiff(data),
         ImageDecodeRoute::Emf => decode_emf(data),
+        ImageDecodeRoute::Wmf => crate::wmf::decode_wmf(data, fonts),
         ImageDecodeRoute::Other => decode_png_or_other(data),
     }
 }

@@ -1182,6 +1182,7 @@ dependencies = [
 name = "oxml-pdf"
 version = "0.16.0"
 dependencies = [
+ "encoding_rs",
  "jpeg-encoder",
  "miniz_oxide 0.9.1",
  "oxml-layout",

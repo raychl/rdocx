@@ -1508,7 +1508,11 @@ pub(crate) fn write_pdf_impl(
                 Some(owner) => (Some(owner), None),
                 None => (
                     None,
-                    decode_job(page_idx, (current_idx, &**encoded, content_type)),
+                    decode_job(
+                        &layout.fonts,
+                        page_idx,
+                        (current_idx, &**encoded, content_type),
+                    ),
                 ),
             },
             Some(decoded) => {
@@ -1575,7 +1579,12 @@ pub(crate) fn write_pdf_impl(
                     continue;
                 };
                 let later = (current_idx, &**data, content_type.as_str());
-                match decode_pair(page_idx, (earlier.0, &**earlier.1, earlier.2), later) {
+                match decode_pair(
+                    &layout.fonts,
+                    page_idx,
+                    (earlier.0, &**earlier.1, earlier.2),
+                    later,
+                ) {
                     Some((decoded, later_decoded)) => {
                         record(page_idx, earlier.0, earlier.1, earlier.2, Some(decoded));
                         let later_decoded = later_decoded
@@ -2617,6 +2626,7 @@ fn direct_decode_page(elements: &[PositionedElement]) -> bool {
 /// One image occurrence's complete existing decode. The page and leaf index
 /// name the occurrence for the test probe only.
 fn decode_job(
+    fonts: &[oxml_layout::FontData],
     page_idx: usize,
     (current_idx, data, content_type): (usize, &[u8], &str),
 ) -> Option<image::DecodedImage> {
@@ -2624,7 +2634,7 @@ fn decode_job(
     let job = crate::fx305_job("image-decode", (page_idx << 16) | current_idx);
     #[cfg(not(test))]
     let _ = (page_idx, current_idx);
-    let decoded = image::decode_image(data, content_type);
+    let decoded = image::decode_image_with_fonts(data, content_type, fonts);
     #[cfg(test)]
     job.done(decoded.as_ref().map_or(0, |decoded| {
         decoded.data.capacity() + decoded.alpha.as_ref().map_or(0, Vec::capacity)
@@ -2638,7 +2648,8 @@ fn decode_job(
 /// earlier panic resumes only after the join. The later outcome stays captured
 /// until the caller has recorded the earlier occurrence.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn decode_pair(
+fn decode_pair<'a>(
+    fonts: &'a [oxml_layout::FontData],
     page_idx: usize,
     earlier: (usize, &[u8], &str),
     later: (usize, &[u8], &str),
@@ -2653,11 +2664,11 @@ fn decode_pair(
             .spawn_scoped(scope, move || {
                 #[cfg(test)]
                 let _probe = crate::fx305_install_worker(probe);
-                decode_job(page_idx, later)
+                decode_job(fonts, page_idx, later)
             })
             .ok()?;
         let earlier = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decode_job(page_idx, earlier)
+            decode_job(fonts, page_idx, earlier)
         }));
         Some((earlier, worker.join()))
     })?;
@@ -2667,6 +2678,7 @@ fn decode_pair(
 
 #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
 fn decode_pair(
+    _: &[oxml_layout::FontData],
     _: usize,
     _: (usize, &[u8], &str),
     _: (usize, &[u8], &str),

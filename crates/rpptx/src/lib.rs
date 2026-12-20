@@ -31096,7 +31096,7 @@ fn render_compatible_media(
         oxml_pdf::ImageDrawClass::NotThisDecoder => return Ok(false),
         oxml_pdf::ImageDrawClass::Drawn => {}
     }
-    if format == Some(ImageFormat::Emf) {
+    if matches!(format, Some(ImageFormat::Emf | ImageFormat::Wmf)) {
         return Ok(true);
     }
     let Some(info) = probe(bytes).filter(|info| info.width_px > 0 && info.height_px > 0) else {

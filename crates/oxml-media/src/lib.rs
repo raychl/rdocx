@@ -330,7 +330,75 @@ pub fn probe(data: &[u8]) -> Option<ImageInfo> {
         ImageFormat::Bmp => probe_bmp(data),
         ImageFormat::Webp => probe_webp(data),
         ImageFormat::Emf => probe_emf(data),
-        ImageFormat::Tiff | ImageFormat::Svg | ImageFormat::Wmf => None,
+        ImageFormat::Wmf => probe_wmf(data),
+        ImageFormat::Tiff | ImageFormat::Svg => None,
+    }
+}
+
+/// WMF dimensions come from the placeable header's inclusive bounding box, or
+/// from the standard header's bounding box when the placeable header is absent.
+/// Standard WMF has no `SETWINDOWEXT` at header level, so only the frame is
+/// available there.
+fn probe_wmf(data: &[u8]) -> Option<ImageInfo> {
+    if data.starts_with(b"\xd7\xcd\xc6\x9a") {
+        if data.len() < 22 {
+            return None;
+        }
+        let left = i64::from(read_le_u16(data, 6)? as i16);
+        let top = i64::from(read_le_u16(data, 8)? as i16);
+        let right = i64::from(read_le_u16(data, 10)? as i16);
+        let bottom = i64::from(read_le_u16(data, 12)? as i16);
+        let (width, height) = (right - left + 1, bottom - top + 1);
+        let width = u32::try_from(width).ok().filter(|value| *value > 0)?;
+        let height = u32::try_from(height).ok().filter(|value| *value > 0)?;
+        return Some(wmf_info(width, height));
+    }
+    // A standard (non-placeable) METAHEADER declares no frame. The extent
+    // comes from the first `META_SETWINDOWEXT` (Y then X, 16-bit) record.
+    let header_size = read_le_u16(data, 2)?;
+    if header_size < 9 {
+        return None;
+    }
+    let mut offset = usize::from(header_size) * 2;
+    while offset + 6 <= data.len() {
+        let words = usize::try_from(read_le_u32(data, offset)?).ok()?;
+        let kind = read_le_u16(data, offset + 4)?;
+        if kind == 0 {
+            break;
+        }
+        let size = words.checked_mul(2)?;
+        if size < 6 {
+            break;
+        }
+        let end = offset.checked_add(size)?;
+        if end > data.len() {
+            break;
+        }
+        if kind == 0x020c && size >= 10 {
+            let extent_y = read_le_u16(data, offset + 6)? as i16;
+            let extent_x = read_le_u16(data, offset + 8)? as i16;
+            let (width, height) = (i64::from(extent_x), i64::from(extent_y));
+            let width = u32::try_from(width).ok().filter(|value| *value > 0)?;
+            let height = u32::try_from(height).ok().filter(|value| *value > 0)?;
+            return Some(wmf_info(width, height));
+        }
+        offset = end;
+    }
+    None
+}
+
+fn wmf_info(width_px: u32, height_px: u32) -> ImageInfo {
+    ImageInfo {
+        format: ImageFormat::Wmf,
+        width_px,
+        height_px,
+        dpi_x: None,
+        dpi_y: None,
+        // A vector header declares neither channel depth nor alpha. Actual
+        // raster eligibility belongs to the bounded metafile player.
+        bit_depth: 0,
+        channels: 0,
+        has_alpha: false,
     }
 }
 
