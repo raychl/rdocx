@@ -24661,6 +24661,18 @@ impl<'a> SlideRef<'a> {
             .as_ref()
             .map(|notes| notes.notes.notes_text())
     }
+
+    /// Returns whether the slide carries a non-empty animation timing tree.
+    ///
+    /// Static renderers ignore animation timing; this read lets callers report
+    /// that the slide was simplified without parsing the slide XML themselves.
+    pub fn has_timing(&self) -> bool {
+        self.record
+            .slide
+            .timing
+            .as_ref()
+            .is_some_and(|timing| !timing.nodes().is_empty())
+    }
 }
 
 /// The structural kind of one PresentationML shape-tree child.
@@ -42614,6 +42626,30 @@ mod write_tests {
         let _ = slide;
         deck.set_slide_transition(0, None).unwrap();
         assert!(deck.slide(0).unwrap().transition().is_none());
+    }
+
+    #[test]
+    fn slide_has_timing_reports_non_empty_animation_trees() {
+        let mut deck = Presentation::new().unwrap();
+        deck.add_slide(1).unwrap();
+        assert!(!deck.slide(0).unwrap().has_timing());
+        let timing = CT_Timing::from_xml(
+            format!(
+                "<p:timing xmlns:p=\"{}\"><p:tnLst/></p:timing>",
+                rpptx_oxml::namespace::P_NS
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        Arc::make_mut(&mut deck.slides[0]).slide.timing = Some(timing);
+        assert!(!deck.slide(0).unwrap().has_timing());
+        let timing = CT_Timing::from_xml(format!("<p:timing xmlns:p=\"{}\"><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" nodeType=\"mainSeq\"><p:childTnLst/></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>", rpptx_oxml::namespace::P_NS).as_bytes()).unwrap();
+        Arc::make_mut(&mut deck.slides[0]).slide.timing = Some(timing);
+        assert!(deck.slide(0).unwrap().has_timing());
+        let reopened = Presentation::from_bytes(&deck.to_bytes().unwrap()).unwrap();
+        assert!(reopened.slide(0).unwrap().has_timing());
+        Arc::make_mut(&mut deck.slides[0]).slide.timing = None;
+        assert!(!deck.slide(0).unwrap().has_timing());
     }
 
     #[test]
