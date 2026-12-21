@@ -1281,7 +1281,10 @@ fn face_style_adjustment(
     let default_below_regular = weight_axis.is_some_and(|weight| weight.def_value < 400.0);
     let genuine_bold = if bold {
         if default_below_regular {
-            true
+            // WPS keeps the sub-regular default instance (e.g. Noto Sans SC
+            // Thin/100) and fakes bold with a centered stroke instead of
+            // selecting 700 or a real bold face.
+            false
         } else {
             match weight_axis {
                 Some(weight) => select(*b"wght", weight, 700.0) >= 700.0,
@@ -3322,6 +3325,13 @@ impl FontManager {
             .is_some_and(|units| units.cjk)
     }
 
+    /// Whether the selected face for `font_id` is painted with a synthetic
+    /// (centered stroke) bold rather than a real bold face.
+    pub fn font_is_synthetic_bold(&self, font_id: FontId) -> bool {
+        self.get_font(font_id)
+            .is_ok_and(|font| font.synthetic_bold)
+    }
+
     /// Get font metrics at a given size in points.
     pub fn metrics(&self, font_id: FontId, size_pt: f64) -> Result<FontMetrics> {
         let font = self.get_font(font_id)?;
@@ -4389,6 +4399,7 @@ impl FontManager {
             italic: font.italic,
             variations: font.variations.clone(),
             synthetic_bold: font.synthetic_bold,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
             synthetic_italic: font.synthetic_italic,
         })
     }
@@ -4406,6 +4417,7 @@ impl FontManager {
                 italic: f.italic,
                 variations: f.variations.clone(),
                 synthetic_bold: f.synthetic_bold,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: f.synthetic_italic,
             })
             .collect()

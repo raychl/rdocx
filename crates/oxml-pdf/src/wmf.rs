@@ -777,6 +777,7 @@ mod tests {
             italic: false,
             variations: Vec::new(),
             synthetic_bold: false,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
             synthetic_italic: false,
         }
     }

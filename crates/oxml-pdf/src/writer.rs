@@ -3379,7 +3379,7 @@ fn apply_text_synthesis(
     }
     if font.synthetic_bold {
         content.set_stroke_rgb(color.r as f32, color.g as f32, color.b as f32);
-        content.set_line_width((size / 24.0) as f32);
+        content.set_line_width(size as f32 * font.synthetic_bold_stroke_em);
         content.set_line_cap(LineCapStyle::RoundCap);
         content.set_line_join(LineJoinStyle::RoundJoin);
         content.set_text_rendering_mode(TextRenderingMode::FillStroke);
@@ -4798,6 +4798,7 @@ mod tests {
                 italic: false,
                 variations: vec![],
                 synthetic_bold: false,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: false,
             },
             subset_bytes: Vec::new(),
@@ -5586,6 +5587,7 @@ mod tests {
             italic: false,
             variations: Vec::new(),
             synthetic_bold: false,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
             synthetic_italic: false,
         });
         let bytes =
@@ -5693,6 +5695,7 @@ mod tests {
                 italic: false,
                 variations: vec![],
                 synthetic_bold: false,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: false,
             }],
             None,
@@ -6441,6 +6444,7 @@ mod tests {
                 italic: false,
                 variations: vec![],
                 synthetic_bold: false,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: false,
             },
             subset_bytes: Vec::new(),
@@ -6914,6 +6918,7 @@ mod tests {
             italic: false,
             variations: vec![],
             synthetic_bold: false,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
             synthetic_italic: false,
         };
         // Content with each resource name replaced by the font it binds.

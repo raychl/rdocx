@@ -1728,6 +1728,7 @@ mod tests {
             italic: false,
             variations: vec![],
             synthetic_bold: false,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
             synthetic_italic: false,
         }
     }
@@ -4327,6 +4328,7 @@ mod tests {
                 italic: false,
                 variations: vec![],
                 synthetic_bold: false,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: false,
             };
             let width = number(&artifact, "width");

@@ -461,6 +461,16 @@ fn shape_run(
         font_manager.resolve_font_for_text(typeface, style.bold, style.italic, &rendered_text)?;
     let metrics = font_manager.metrics(font_id, font_size)?;
     let mut shaped = font_manager.shape_text(font_id, &rendered_text, font_size)?;
+    if font_manager.font_is_synthetic_bold(font_id) {
+        // WPS lays fake-bold runs out one twip (0.05 pt) wider per em than their
+        // nominal size: a 14 pt Noto Sans SC Thin bold run advances 14.05 pt,
+        // which is what breaks a line before the last fitting glyph on slide 26.
+        let factor = (font_size + 0.05) / font_size;
+        for advance in &mut shaped.advances {
+            *advance *= factor;
+        }
+        shaped.width *= factor;
+    }
     if let Some(spacing) = style.spacing {
         for advance in &mut shaped.advances {
             *advance += spacing;
@@ -990,12 +1000,20 @@ fn shape_multilingual_items_preserving_controls(
                         "multilingual paragraph shaping crossed a styled text boundary".to_owned(),
                     )
                 })?;
-            if let Some(spacing) = spacing {
+            let synthetic_bold = font_manager.font_is_synthetic_bold(span.base().font_id);
+            if spacing.is_some() || synthetic_bold {
                 let mut base = span.base().clone();
+                // WPS lays fake-bold runs out one twip (0.05 pt) wider per em;
+                // letter spacing applies after that.
+                let factor = if synthetic_bold {
+                    (base.font_size + 0.05) / base.font_size
+                } else {
+                    1.0
+                };
                 let advances = span
                     .x_advances()
                     .iter()
-                    .map(|advance| advance + spacing)
+                    .map(|advance| advance * factor + spacing.unwrap_or(0.0))
                     .collect::<Vec<_>>();
                 base.advances = advances.clone();
                 base.width = advances.iter().sum();
@@ -2473,6 +2491,41 @@ mod tests {
             })
             .expect("text run");
         assert_close(run.origin.x, 72.0);
+    }
+
+    #[test]
+    fn fake_bold_noto_advances_one_twip_wider_per_em() {
+        let bold_style = ResolvedRunStyle {
+            font_size: Some(14.0),
+            bold: true,
+            latin_typeface: Some("Noto Sans SC".into()),
+            east_asian_typeface: Some("Noto Sans SC".into()),
+            ..Default::default()
+        };
+        let regular_style = ResolvedRunStyle {
+            bold: false,
+            ..bold_style.clone()
+        };
+        let mut widths = Vec::new();
+        for style in [regular_style, bold_style] {
+            let body = ResolvedTextBody {
+                paragraphs: vec![ResolvedParagraph {
+                    runs: vec![ResolvedTextRun::Text {
+                        text: "你好".to_owned(),
+                        style,
+                    }],
+                    ..ResolvedParagraph::default()
+                }],
+                ..text_body(TextInsets::default())
+            };
+            let mut fonts = FontManager::new_deterministic().expect("deterministic fonts");
+            let stacked =
+                stack_text(&mut fonts, test_content_box(400.0), &body).expect("stack fake bold");
+            widths.push(stacked.width);
+        }
+        // Two 14 pt CJK ems; the fake-bold run lays out 0.05 pt wider per em.
+        assert_close(widths[0], 28.0);
+        assert_close(widths[1], 28.1);
     }
 
     #[test]

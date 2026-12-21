@@ -359,12 +359,15 @@ pub fn layout_presentation_with_displayed_numbers(
             .into_iter()
             .map(|message| Diagnostic { message }),
     );
-    let mut layout = LayoutResult::new(
-        pages,
-        font_manager.all_font_data(),
-        input.metadata.clone(),
-        Vec::new(),
-    );
+    // WPS Impress paints synthetic bold (e.g. Noto Sans SC Thin at a bold
+    // request, or SimSun) with a centered stroke of 0.0286 em rather than
+    // Word's 1/24 em.
+    const WPS_SYNTHETIC_BOLD_STROKE_EM: f32 = 0.0286;
+    let mut fonts = font_manager.all_font_data();
+    for font in &mut fonts {
+        font.synthetic_bold_stroke_em = WPS_SYNTHETIC_BOLD_STROKE_EM;
+    }
+    let mut layout = LayoutResult::new(pages, fonts, input.metadata.clone(), Vec::new());
     diagnostics.extend(font_manager.current_font_diagnostics().iter().cloned());
     layout.diagnostics = diagnostics;
     Ok(layout)

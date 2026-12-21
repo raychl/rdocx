@@ -1600,7 +1600,7 @@ fn render_positioned_glyph_run(
                 // Round joins use a fixed path-unit tolerance in tiny-skia.
                 // Stroke in points so the tolerance matches other painted paths.
                 let stroke = Stroke {
-                    width: (glyph_run.font_size / 24.0) as f32,
+                    width: glyph_run.font_size as f32 * font_data.synthetic_bold_stroke_em,
                     line_cap: tiny_skia::LineCap::Round,
                     line_join: tiny_skia::LineJoin::Round,
                     ..Stroke::default()

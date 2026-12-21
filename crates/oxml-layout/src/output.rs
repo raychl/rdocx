@@ -671,6 +671,9 @@ pub struct FontData {
     pub variations: Vec<([u8; 4], f32)>,
     /// Paint selected outlines with deterministic1/24em centered stroke.
     pub synthetic_bold: bool,
+    /// Centered stroke width painted for `synthetic_bold`, as a fraction of
+    /// the em. Word/rdocx uses 1/24 em; WPS Impress paints 0.0286 em.
+    pub synthetic_bold_stroke_em: f32,
     /// Paint selected outlines with deterministic12degree baseline shear.
     pub synthetic_italic: bool,
 }
@@ -958,6 +961,7 @@ mod group_output_tests {
                 italic: false,
                 variations: vec![],
                 synthetic_bold: false,
+                synthetic_bold_stroke_em: 1.0 / 24.0,
                 synthetic_italic: false,
             }],
             None,
