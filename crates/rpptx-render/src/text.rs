@@ -1048,8 +1048,10 @@ fn stack_shaped_text(
     // is shorter (a SimSun-only line after one with Calibri) shifts its
     // content down by the difference, and later lines of the paragraph follow.
     // The paragraph's nominal height stays on the grid, so the shift does not
-    // leak into the next paragraph's start.
+    // leak into the next paragraph's start. A non-top paragraph following the
+    // top-aligned one (even across empty paragraphs) keeps the final shift.
     let mut previous_line_top: Option<f64> = None;
+    let mut carried_shift = 0.0;
 
     let last_paragraph = text.paragraphs.len().saturating_sub(1);
     for (index, (paragraph, (shaped_items, base_direction))) in
@@ -1067,15 +1069,17 @@ fn stack_shaped_text(
             line_spacing_reduction.unwrap_or(0.0),
         );
         let lines = break_multilingual_into_lines(&items, &params, font_manager, *base_direction)?;
-        if paragraph.font_alignment != TextFontAlignment::Top {
+        let is_top = paragraph.font_alignment == TextFontAlignment::Top;
+        if !is_top {
             previous_line_top = None;
         }
-        let mut line_shift = 0.0;
+        let mut line_shift = if is_top { 0.0 } else { carried_shift };
+        let mut shifted_top_line = false;
 
         for line in &lines {
             width_fits &= ink_width(line) <= line.available_width + 0.01;
             let line_size = line_font_size(line).unwrap_or(font_size);
-            let line_top = (paragraph.font_alignment == TextFontAlignment::Top)
+            let line_top = is_top
                 .then(|| line_window_top(line, font_manager))
                 .flatten();
             if let (Some(previous), Some(current)) = (previous_line_top, line_top)
@@ -1085,6 +1089,7 @@ fn stack_shaped_text(
             }
             if let Some(top) = line_top {
                 previous_line_top = Some(top);
+                shifted_top_line = true;
             }
             let baseline = y
                 + line_shift
@@ -1118,6 +1123,13 @@ fn stack_shaped_text(
             });
             width = width.max(occupied_width);
             y += line.height;
+        }
+        if is_top {
+            if shifted_top_line {
+                carried_shift = line_shift;
+            }
+        } else {
+            carried_shift = line_shift;
         }
 
         if index < last_paragraph || text.space_first_last_paragraph {
