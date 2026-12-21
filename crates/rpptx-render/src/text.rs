@@ -1255,15 +1255,20 @@ fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64
     let mut has_cjk = false;
     let mut tallest: Option<(f64, f64)> = None;
     for item in &line.items {
-        let (font_size, font_id) = match item {
-            LineItem::Text(segment) => (segment.font_size, segment.font_id),
+        let (font_size, font_id, text) = match item {
+            LineItem::Text(segment) => (segment.font_size, segment.font_id, segment.text.as_str()),
             LineItem::MultilingualText(segment) => {
-                (segment.base().font_size, segment.base().font_id)
+                (segment.base().font_size, segment.base().font_id, segment.text())
             }
             _ => continue,
         };
-        if font_manager.font_declares_cjk_codepage(font_id) {
+        let declares_cjk = font_manager.font_declares_cjk_codepage(font_id);
+        if declares_cjk {
             has_cjk = true;
+        } else if text.chars().any(is_cjk_ideograph) {
+            // A custom subset face (e.g. bundled FangSong) rendering CJK
+            // without OS/2 CJK codepage bits does not drive the baseline share.
+            continue;
         }
         let Ok(metrics) = font_manager.metrics(font_id, font_size) else {
             continue;
@@ -1281,6 +1286,13 @@ fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64
         }
     }
     has_cjk.then(|| tallest.map(|(_, share)| share)).flatten()
+}
+
+fn is_cjk_ideograph(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff
+    )
 }
 
 /// Distance from a line box's top to its baseline, where PowerPoint puts it.
