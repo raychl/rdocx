@@ -4545,8 +4545,17 @@ fn multilingual_break_opportunities(text: &str) -> HashSet<usize> {
         }
     }
     opportunities.retain(|offset| {
-        let before = text[..*offset].chars().next_back();
+        let mut before_chars = text[..*offset].chars().rev();
+        let before = before_chars.next();
         let after = text[*offset..].chars().next();
+        // WPS/PowerPoint keep solidus-joined alphanumeric tokens such as
+        // `SM2/SM3/SM4` together instead of breaking after `/`.
+        if before == Some('/')
+            && before_chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && after.is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
         before
             .zip(after)
             .is_none_or(|(before, after)| crate::line::multilingual_break_allowed(before, after))
@@ -10023,5 +10032,17 @@ for feature in ['smcp=0','smcp=1']:
             !neg_breaks.contains(&7),
             "leading minus before digit must not break: {neg_breaks:?}"
         );
+    }
+
+    #[test]
+    fn solidus_joined_alphanumerics_do_not_break() {
+        let text = "包括SM2/SM3/SM4国密算法";
+        let breaks = multilingual_break_opportunities(text);
+        assert!(breaks.contains(&6), "CJK to Latin may break: {breaks:?}");
+        assert!(
+            !breaks.contains(&10) && !breaks.contains(&14),
+            "solidus inside an alphanumeric token must not break: {breaks:?}"
+        );
+        assert!(breaks.contains(&17), "Latin to CJK may break: {breaks:?}");
     }
 }
