@@ -1043,6 +1043,13 @@ fn stack_shaped_text(
     let mut y = content.y;
     let mut width = 0.0_f64;
     let mut width_fits = true;
+    // `fontAlgn="t"` top-aligns runs to a grid where WPS keeps the tallest
+    // Windows ascent seen so far as the line top: a line whose tallest ascent
+    // is shorter (a SimSun-only line after one with Calibri) shifts its
+    // content down by the difference, and later lines of the paragraph follow.
+    // The paragraph's nominal height stays on the grid, so the shift does not
+    // leak into the next paragraph's start.
+    let mut previous_line_top: Option<f64> = None;
 
     let last_paragraph = text.paragraphs.len().saturating_sub(1);
     for (index, (paragraph, (shaped_items, base_direction))) in
@@ -1060,23 +1067,32 @@ fn stack_shaped_text(
             line_spacing_reduction.unwrap_or(0.0),
         );
         let lines = break_multilingual_into_lines(&items, &params, font_manager, *base_direction)?;
-        let line_tops: Vec<Option<f64>> = if paragraph.font_alignment == TextFontAlignment::Top {
-            lines
-                .iter()
-                .map(|line| line_window_top(line, font_manager))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if paragraph.font_alignment != TextFontAlignment::Top {
+            previous_line_top = None;
+        }
+        let mut line_shift = 0.0;
 
-        for (line_index, line) in lines.iter().enumerate() {
+        for line in &lines {
             width_fits &= ink_width(line) <= line.available_width + 0.01;
             let line_size = line_font_size(line).unwrap_or(font_size);
-            let baseline = y + baseline_offset(
-                line,
-                SINGLE_SPACING_EM * line_size,
-                cjk_ascent_share(line, font_manager),
-            );
+            let line_top = (paragraph.font_alignment == TextFontAlignment::Top)
+                .then(|| line_window_top(line, font_manager))
+                .flatten();
+            if let (Some(previous), Some(current)) = (previous_line_top, line_top)
+                && previous > current
+            {
+                line_shift += previous - current;
+            }
+            if let Some(top) = line_top {
+                previous_line_top = Some(top);
+            }
+            let baseline = y
+                + line_shift
+                + baseline_offset(
+                    line,
+                    SINGLE_SPACING_EM * line_size,
+                    cjk_ascent_share(line, font_manager),
+                );
             let element_start = elements.len();
             let shifts = font_alignment_shifts(line, paragraph.font_alignment, font_manager);
             let (start_x, occupied_width) = emit_line_items_with_shifts(
@@ -1093,7 +1109,7 @@ fn stack_shaped_text(
                 text: line_text(line),
                 bounds: Rect {
                     x: start_x,
-                    y,
+                    y: y + line_shift,
                     width: occupied_width,
                     height: line.height,
                 },
@@ -1102,18 +1118,6 @@ fn stack_shaped_text(
             });
             width = width.max(occupied_width);
             y += line.height;
-            // `fontAlgn="t"` top-aligns runs to a grid shared by the whole
-            // paragraph. WPS gives a line whose tallest Windows ascent falls
-            // short of the previous line's (a SimSun-only line after a line
-            // with Calibri) the difference on top of the nominal pitch, so
-            // mixed-to-SimSun pitches are 1.70 pt longer at 18 pt.
-            if paragraph.font_alignment == TextFontAlignment::Top
-                && let Some(Some(top)) = line_tops.get(line_index)
-                && let Some(Some(next_top)) = line_tops.get(line_index + 1)
-                && top > next_top
-            {
-                y += top - next_top;
-            }
         }
 
         if index < last_paragraph || text.space_first_last_paragraph {
@@ -1278,9 +1282,11 @@ fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64
     for item in &line.items {
         let (font_size, font_id, text) = match item {
             LineItem::Text(segment) => (segment.font_size, segment.font_id, segment.text.as_str()),
-            LineItem::MultilingualText(segment) => {
-                (segment.base().font_size, segment.base().font_id, segment.text())
-            }
+            LineItem::MultilingualText(segment) => (
+                segment.base().font_size,
+                segment.base().font_id,
+                segment.text(),
+            ),
             _ => continue,
         };
         let declares_cjk = font_manager.font_declares_cjk_codepage(font_id);
