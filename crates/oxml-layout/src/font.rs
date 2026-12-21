@@ -1320,6 +1320,10 @@ struct WordLineUnits {
     own_split: Option<(i32, i32, i32)>,
     /// Actual OS/2 CJK codepage coverage, not a font-name or script guess.
     cjk: bool,
+    /// Raw OS/2 `usWinAscent` in design units.
+    window_ascent: i32,
+    /// Raw OS/2 `usWinDescent` in design units, positive.
+    window_descent: i32,
 }
 
 impl WordLineUnits {
@@ -1331,6 +1335,20 @@ impl WordLineUnits {
             .raw_face()
             .table(ttf_parser::Tag::from_bytes(b"OS/2"))?;
         let hhea = face.tables().hhea;
+        // `usWinAscent` and `usWinDescent` are unsigned. ttf-parser reads
+        // them as signed and negates the descent, which overflows at 32768,
+        // so the two fields are read here directly.
+        let unsigned = |offset: usize| {
+            table
+                .get(offset..offset + 2)
+                .map(|bytes| i32::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+        };
+        let window_ascent = unsigned(74)
+            .filter(|ascent| *ascent > 0)
+            .unwrap_or(i32::from(hhea.ascender));
+        let window_descent = unsigned(76)
+            .filter(|descent| *descent > 0)
+            .unwrap_or(-i32::from(hhea.descender));
         // Version 1 added both codepage-range words. A truncated range is
         // not a positive face classification. CP932/936/949/950 occupy bits 17 through 20.
         let cjk = table.len() >= 86
@@ -1343,6 +1361,8 @@ impl WordLineUnits {
                 leading: 0,
                 own_split: None,
                 cjk: true,
+                window_ascent,
+                window_descent,
             });
         }
         if os2.use_typographic_metrics() {
@@ -1352,16 +1372,10 @@ impl WordLineUnits {
                 leading: i32::from(os2.typographic_line_gap()).max(0),
                 own_split: None,
                 cjk: false,
+                window_ascent,
+                window_descent,
             });
         }
-        // `usWinAscent` and `usWinDescent` are unsigned. ttf-parser reads
-        // them as signed and negates the descent, which overflows at 32768,
-        // so the two fields are read here directly.
-        let unsigned = |offset: usize| {
-            table
-                .get(offset..offset + 2)
-                .map(|bytes| i32::from(u16::from_be_bytes([bytes[0], bytes[1]])))
-        };
         let ascent = unsigned(74)?;
         let descent = unsigned(76)?;
         if ascent + descent == 0 {
@@ -1383,6 +1397,8 @@ impl WordLineUnits {
                 && hhea_descent >= 0)
                 .then_some((hhea_ascent, hhea_descent, hhea_gap)),
             cjk: false,
+            window_ascent,
+            window_descent,
         })
     }
 }
@@ -3343,6 +3359,8 @@ impl FontManager {
             leading: i32::from(font.line_gap).max(0),
             own_split: None,
             cjk: false,
+            window_ascent: i32::from(font.ascender),
+            window_descent: -i32::from(font.descender),
         });
 
         let (ascent, descent, leading) = units.own_split.filter(|_| font.own_face).unwrap_or((
@@ -3361,6 +3379,30 @@ impl FontManager {
             line_gap: f64::from(leading) * scale,
             units_per_em: font.units_per_em,
         })
+    }
+
+    /// The raw OS/2 `usWinAscent` and `usWinDescent` metrics at a size.
+    ///
+    /// Unlike [`FontManager::word_line_metrics`], these keep the Windows box
+    /// without the own-face hhea split or the CJK 15 percent expansion. WPS
+    /// top-aligns mixed-font runs (`a:pPr/@fontAlgn="t"`) on these boxes.
+    pub fn window_line_metrics(&self, font_id: FontId, size_pt: f64) -> Result<FontMetrics> {
+        let font = self.get_font(font_id)?;
+        let scale = size_pt / font.units_per_em as f64;
+        match font.word_line {
+            Some(units) => Ok(FontMetrics {
+                ascent: f64::from(units.window_ascent) * scale,
+                descent: f64::from(units.window_descent) * scale,
+                line_gap: f64::from(units.leading) * scale,
+                units_per_em: font.units_per_em,
+            }),
+            None => Ok(FontMetrics {
+                ascent: f64::from(font.ascender) * scale,
+                descent: -f64::from(font.descender) * scale,
+                line_gap: f64::from(font.line_gap) * scale,
+                units_per_em: font.units_per_em,
+            }),
+        }
     }
 
     /// Shape a text string using HarfRust. Returns glyph IDs and advances.
@@ -4542,6 +4584,13 @@ fn multilingual_break_opportunities(text: &str) -> HashSet<usize> {
             && bytes[idx + 1].is_ascii_digit()
         {
             opportunities.insert(idx + 1);
+        }
+    }
+    // UAX #14 keeps a fullwidth semicolon off the start of a line; WPS lets a
+    // line begin with `；` (the training deck's p8 breaks between 审核 and ；).
+    for (idx, character) in text.char_indices() {
+        if character == '；' && idx > 0 {
+            opportunities.insert(idx);
         }
     }
     opportunities.retain(|offset| {

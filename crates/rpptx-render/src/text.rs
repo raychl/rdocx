@@ -1474,10 +1474,10 @@ fn emit_line_items(
 
 /// Per-run baseline shifts for `a:pPr/@fontAlgn`.
 ///
-/// `Top` aligns each run's font ascent box with the line top, so a font with a
-/// taller line ascent than the face that sets the baseline sits lower by the
-/// difference (Calibri under SimSun at 18 pt: 1.67 pt). The other values keep
-/// the shared baseline.
+/// `Top` aligns each run's OS/2 Windows ascent box with the line top, so a
+/// font with a taller box than the face that sets the baseline sits lower by
+/// the difference (Calibri under SimSun at 18 pt: 1.67 pt). The other values
+/// keep the shared baseline.
 fn font_alignment_shifts(
     line: &LayoutLine,
     alignment: TextFontAlignment,
@@ -1499,7 +1499,7 @@ fn font_alignment_shifts(
             _ => (None, 0.0, 0.0),
         };
         let top = font_id
-            .and_then(|id| font_manager.word_line_metrics(id, size).ok())
+            .and_then(|id| font_manager.window_line_metrics(id, size).ok())
             .map(|metrics| metrics.ascent);
         entries.push(top);
         if let Some(top) = top
