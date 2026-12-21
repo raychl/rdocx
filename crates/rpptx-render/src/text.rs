@@ -1068,7 +1068,7 @@ fn stack_shaped_text(
                 + baseline_offset(
                     line,
                     SINGLE_SPACING_EM * line_size,
-                    line_is_cjk(line, font_manager),
+                    cjk_ascent_share(line, font_manager),
                 );
             let element_start = elements.len();
             let (start_x, occupied_width) = emit_line_items(
@@ -1242,9 +1242,15 @@ fn scale_segment(segment: &mut TextSegment, scale: f64) {
     }
 }
 
-/// Whether the largest run on a line uses a CJK face (OS/2 CP932/936/949/950).
-fn line_is_cjk(line: &LayoutLine, font_manager: &FontManager) -> bool {
-    let primary = line
+/// Natural ascent share of the line's dominant run when it uses a CJK face
+/// (OS/2 CP932/936/949/950).
+///
+/// The share comes from that face's own metrics, not the merged line extents:
+/// a line mixing SimSun (ascent 0.86, descent 0.14, gap 0.14) with Calibri
+/// (descent 0.25, natural height 1.22) would otherwise take the taller Latin
+/// descent and natural height and depress the share from 0.753 to 0.704.
+fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64> {
+    let (font_size, font_id) = line
         .items
         .iter()
         .filter_map(|item| match item {
@@ -1254,8 +1260,11 @@ fn line_is_cjk(line: &LayoutLine, font_manager: &FontManager) -> bool {
             }
             _ => None,
         })
-        .max_by(|a, b| a.0.total_cmp(&b.0));
-    primary.is_some_and(|(_, id)| font_manager.font_declares_cjk_codepage(id))
+        .filter(|(_, id)| font_manager.font_declares_cjk_codepage(*id))
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let metrics = font_manager.metrics(font_id, font_size).ok()?;
+    let natural = metrics.ascent + metrics.descent + metrics.line_gap;
+    (natural > 0.0).then(|| (metrics.ascent / natural).clamp(0.0, 1.0))
 }
 
 /// Distance from a line box's top to its baseline, where PowerPoint puts it.
@@ -1266,26 +1275,19 @@ fn line_is_cjk(line: &LayoutLine, font_manager: &FontManager) -> bool {
 /// line, so it gives up space above the glyphs first, unless that lifts the
 /// baseline above the same share.
 ///
-/// CJK faces (CP932/936/949/950) instead use their natural ascent share
-/// `ascent / (ascent + descent + line gap)`, which matches WPS/PowerPoint East
-/// Asian layout: CJK faces carry tall ascenders (Microsoft YaHei ≈ 0.80, Noto
-/// CJK ≈ 0.83) where the Latin 3/4 share would raise the text several pixels.
-fn baseline_offset(line: &LayoutLine, single_height: f64, cjk: bool) -> f64 {
+/// CJK faces (CP932/936/949/950) instead pass their natural ascent share
+/// `ascent / (ascent + descent + line gap)` (e.g. Microsoft YaHei ≈ 0.80,
+/// Noto CJK ≈ 0.83), which matches WPS/PowerPoint East Asian layout where
+/// the Latin 3/4 share would raise the text several pixels.
+fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>) -> f64 {
     let glyph_height = line.ascent + line.descent;
-    let share = if glyph_height > 0.0 {
-        if cjk {
-            let natural = glyph_height + line.line_gap;
-            if natural > 0.0 {
-                (line.ascent / natural).clamp(0.0, 1.0)
-            } else {
-                0.75
-            }
-        } else {
+    let share = cjk_share.unwrap_or_else(|| {
+        if glyph_height > 0.0 {
             (line.ascent / glyph_height).min(0.75)
+        } else {
+            0.75
         }
-    } else {
-        0.75
-    };
+    });
     let proportional = line.height * share;
     if line.height > single_height + 0.01 {
         proportional
@@ -5723,8 +5725,8 @@ mod tests {
             hanging_punctuation_width: 0.0,
         };
         let single = 14.0 * 1.2;
-        let latin = baseline_offset(&line, single, false);
-        let cjk = baseline_offset(&line, single, true);
+        let latin = baseline_offset(&line, single, None);
+        let cjk = baseline_offset(&line, single, Some(14.0 / 16.8));
         assert_close(latin, line.height * 0.75);
         assert_close(cjk, line.height * (14.0 / 16.8));
 
@@ -5737,8 +5739,23 @@ mod tests {
         gapped.height = 18.0 * 1.2 * 1.35;
         let share = 220.0 / (220.0 + 36.0 + 36.0);
         assert_close(
-            baseline_offset(&gapped, 18.0 * 1.2, true),
+            baseline_offset(&gapped, 18.0 * 1.2, Some(share)),
             gapped.height * share,
+        );
+
+        // A SimSun line mixed with Calibri has merged extents (ascent 0.859,
+        // descent 0.25, natural 1.2207), but the baseline follows the CJK
+        // face's own 0.753 share instead of the merged 0.704.
+        let mixed = LayoutLine {
+            ascent: 0.859375 * 20.0,
+            descent: 0.25 * 20.0,
+            line_gap: (1.220703125 - 0.859375 - 0.25) * 20.0,
+            height: 20.0 * 1.35,
+            ..line.clone()
+        };
+        assert_close(
+            baseline_offset(&mixed, 20.0 * 1.2, Some(share)),
+            mixed.height * share,
         );
     }
 }
