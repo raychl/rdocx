@@ -1278,17 +1278,18 @@ fn face_style_adjustment(
         selected
     };
     let weight_axis = axis(b"wght");
+    let default_below_regular = weight_axis.is_some_and(|weight| weight.def_value < 400.0);
     let genuine_bold = if bold {
-        match weight_axis {
-            Some(weight) => select(*b"wght", weight, 700.0) >= 700.0,
-            None => face.is_bold() || face.weight().to_number() >= 700,
+        if default_below_regular {
+            true
+        } else {
+            match weight_axis {
+                Some(weight) => select(*b"wght", weight, 700.0) >= 700.0,
+                None => face.is_bold() || face.weight().to_number() >= 700,
+            }
         }
     } else {
-        if let Some(weight) = weight_axis {
-            // A variable font's default instance is not necessarily the regular
-            // weight (e.g. Noto CJK variable fonts default to Thin/ExtraLight).
-            // Regular requests select the 400 instance explicitly instead of
-            // inheriting the axis default.
+        if !default_below_regular && let Some(weight) = weight_axis {
             select(*b"wght", weight, 400.0);
         }
         false
