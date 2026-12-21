@@ -190,6 +190,9 @@ fn merge_paragraph(effective: &mut EffectiveTextProperties, source: &CT_TextPara
     if source.hanging_punctuation.is_some() {
         effective.paragraph.hanging_punctuation = source.hanging_punctuation;
     }
+    if source.font_alignment.is_some() {
+        effective.paragraph.font_alignment = source.font_alignment;
+    }
     if source.line_spacing.is_some() {
         effective.paragraph.line_spacing = source.line_spacing.clone();
     }

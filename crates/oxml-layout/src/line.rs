@@ -1479,9 +1479,11 @@ struct FittingHyphenation {
 /// Whether a complex-script line may break between two logical characters.
 pub(crate) fn multilingual_break_allowed(before: char, after: char) -> bool {
     const OPENING: &[char] = &['(', '[', '{', '〈', '《', '「', '『', '【', '〔', '〖'];
+    // WPS exports break before a fullwidth semicolon (a line may begin with
+    // `；`), so only the other closing punctuation is forbidden at line start.
     const CLOSING_OR_NONSTARTER: &[char] = &[
         ')', ']', '}', '〉', '》', '」', '』', '】', '〕', '〗', '、', '。', '，', '．', '！',
-        '？', '：', '；', '％', '‰',
+        '？', '：', '％', '‰',
     ];
     !OPENING.contains(&before) && !CLOSING_OR_NONSTARTER.contains(&after)
 }

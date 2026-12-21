@@ -9,7 +9,7 @@ use oxml_layout::{
 use rpptx_layout::{
     ParagraphAlignment, ResolvedAutofit, ResolvedBullet, ResolvedBulletSize, ResolvedParagraph,
     ResolvedRunStyle, ResolvedShape, ResolvedTextBody, ResolvedTextRun, ResolvedTextSpacing,
-    TextAnchor, TextDirection,
+    TextAnchor, TextDirection, TextFontAlignment,
 };
 
 use crate::TextLineLayout;
@@ -1071,11 +1071,13 @@ fn stack_shaped_text(
                     cjk_ascent_share(line, font_manager),
                 );
             let element_start = elements.len();
-            let (start_x, occupied_width) = emit_line_items(
+            let shifts = font_alignment_shifts(line, paragraph.font_alignment, font_manager);
+            let (start_x, occupied_width) = emit_line_items_with_shifts(
                 line,
                 paragraph.alignment,
                 content.x,
                 baseline,
+                &shifts,
                 &mut elements,
             );
             line_ranges.push((element_start, elements.len()));
@@ -1459,11 +1461,68 @@ fn paragraph_spacing(spacing: Option<&ResolvedTextSpacing>, font_size: f64) -> f
 
 /// Emits one line and returns its start x and the width its items occupy,
 /// hanging spaces included.
+#[cfg(test)]
 fn emit_line_items(
     line: &LayoutLine,
     alignment: ParagraphAlignment,
     content_x: f64,
     baseline: f64,
+    elements: &mut Vec<PositionedElement>,
+) -> (f64, f64) {
+    emit_line_items_with_shifts(line, alignment, content_x, baseline, &[], elements)
+}
+
+/// Per-run baseline shifts for `a:pPr/@fontAlgn`.
+///
+/// `Top` aligns each run's font ascent box with the line top, so a font with a
+/// taller line ascent than the face that sets the baseline sits lower by the
+/// difference (Calibri under SimSun at 18 pt: 1.67 pt). The other values keep
+/// the shared baseline.
+fn font_alignment_shifts(
+    line: &LayoutLine,
+    alignment: TextFontAlignment,
+    font_manager: &FontManager,
+) -> Vec<f64> {
+    if alignment != TextFontAlignment::Top {
+        return Vec::new();
+    }
+    let mut entries = Vec::with_capacity(line.items.len());
+    let mut reference: Option<(f64, f64)> = None;
+    for item in &line.items {
+        let (font_id, size, ascent) = match item {
+            LineItem::Text(segment) => (Some(segment.font_id), segment.font_size, segment.ascent),
+            LineItem::MultilingualText(segment) => (
+                Some(segment.font_id()),
+                segment.base().font_size,
+                segment.base().ascent,
+            ),
+            _ => (None, 0.0, 0.0),
+        };
+        let top = font_id
+            .and_then(|id| font_manager.word_line_metrics(id, size).ok())
+            .map(|metrics| metrics.ascent);
+        entries.push(top);
+        if let Some(top) = top
+            && reference.is_none_or(|(tallest, _)| ascent > tallest)
+        {
+            reference = Some((ascent, top));
+        }
+    }
+    let Some((_, reference_top)) = reference else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .map(|top| top.map_or(0.0, |top| top - reference_top))
+        .collect()
+}
+
+fn emit_line_items_with_shifts(
+    line: &LayoutLine,
+    alignment: ParagraphAlignment,
+    content_x: f64,
+    baseline: f64,
+    shifts: &[f64],
     elements: &mut Vec<PositionedElement>,
 ) -> (f64, f64) {
     let element_start = elements.len();
@@ -1472,16 +1531,30 @@ fn emit_line_items(
     // Spaces hanging past the line end are not gaps to widen.
     let ink = hang_start..line.items.len() - hang_end;
     let remaining = line.available_width - ink_width(line);
-    let distribute = match alignment {
-        ParagraphAlignment::Justified if !line.is_last => {
-            let gaps = word_gap_count(&line.items[ink.clone()]);
-            (gaps > 0).then_some((remaining.max(0.0) / gaps as f64, false))
+    let rich_justified = alignment == ParagraphAlignment::Justified
+        && !line.is_last
+        && line.items[ink.clone()]
+            .iter()
+            .any(|item| matches!(item, LineItem::MultilingualText(_)));
+    let rich_advances = if rich_justified {
+        rich_justification_advances(line, &ink, remaining)
+    } else {
+        Vec::new()
+    };
+    let distribute = if rich_justified {
+        None
+    } else {
+        match alignment {
+            ParagraphAlignment::Justified if !line.is_last => {
+                let gaps = word_gap_count(&line.items[ink.clone()]);
+                (gaps > 0).then_some((remaining.max(0.0) / gaps as f64, false))
+            }
+            ParagraphAlignment::Distributed => {
+                let gaps = glyph_gap_count(&line.items[ink.clone()]);
+                (gaps > 0).then_some((remaining.max(0.0) / gaps as f64, true))
+            }
+            _ => None,
         }
-        ParagraphAlignment::Distributed => {
-            let gaps = glyph_gap_count(&line.items[ink.clone()]);
-            (gaps > 0).then_some((remaining.max(0.0) / gaps as f64, true))
-        }
-        _ => None,
     };
     let alignment_offset = match alignment {
         ParagraphAlignment::Center => remaining / 2.0,
@@ -1496,6 +1569,7 @@ fn emit_line_items(
         .map_or(0, |_| glyph_gap_count(&line.items[ink.clone()]));
 
     for (index, item) in line.items.iter().enumerate() {
+        let item_baseline = baseline + shifts.get(index).copied().unwrap_or(0.0);
         match item {
             LineItem::Text(segment) => {
                 let (advances, effective_width) = distributed_advances(
@@ -1508,15 +1582,30 @@ fn emit_line_items(
                     advances,
                     effective_width,
                     x,
-                    baseline,
+                    item_baseline,
                     line.height,
                     elements,
                 );
                 x += effective_width;
             }
             LineItem::MultilingualText(segment) => {
-                emit_multilingual_segment(segment, x, baseline, line.height, elements);
-                x += segment.width();
+                let custom = rich_advances
+                    .get(index)
+                    .and_then(|advances| advances.as_ref());
+                let (advances, effective_width) = match custom {
+                    Some(advances) => (advances.clone(), advances.iter().sum::<f64>()),
+                    None => (segment.x_advances().to_vec(), segment.width()),
+                };
+                emit_multilingual_segment(
+                    segment,
+                    advances,
+                    effective_width,
+                    x,
+                    item_baseline,
+                    line.height,
+                    elements,
+                );
+                x += effective_width;
             }
             LineItem::Marker(segment) => {
                 emit_segment(
@@ -1564,6 +1653,103 @@ fn emit_line_items(
         elements[position] = PositionedElement::MultilingualText(run);
     }
     (start_x, x - start_x)
+}
+
+/// Justified CJK lines spread the leftover width over every glyph gap of the
+/// rich spans, not only word spaces: WPS keeps Latin words and digits at their
+/// shaped advances and adds the same share after each glyph. Leading spaces
+/// stay natural, and the share is split in whole twips with the remainder on
+/// the last gaps, matching WPS's snapped positions.
+fn rich_justification_advances(
+    line: &LayoutLine,
+    ink: &std::ops::Range<usize>,
+    remaining: f64,
+) -> Vec<Option<Vec<f64>>> {
+    let mut result = vec![None; line.items.len()];
+    let rich = ink
+        .clone()
+        .filter_map(|index| match &line.items[index] {
+            LineItem::MultilingualText(segment) => Some((index, segment)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let total_glyphs = rich
+        .iter()
+        .map(|(_, segment)| segment.x_advances().len())
+        .sum::<usize>();
+    if rich.is_empty() || remaining <= 0.0 || total_glyphs < 2 {
+        return result;
+    }
+    let mut leading = 0_usize;
+    'leading: for (_, segment) in &rich {
+        for glyph in 0..segment.x_advances().len() {
+            if glyph_is_whitespace(segment, glyph) {
+                leading += 1;
+            } else {
+                break 'leading;
+            }
+        }
+    }
+    let gaps = total_glyphs - 1;
+    let Some(pool) = gaps.checked_sub(leading).filter(|pool| *pool > 0) else {
+        return result;
+    };
+    // WPS lays glyphs out on a 1/20 pt (twip) grid. Keep that grid and hand
+    // the remaining twips to the last gaps of the line.
+    let mut quantized = Vec::with_capacity(rich.len());
+    let mut natural_twips = 0_i64;
+    for (index, segment) in &rich {
+        let advances = segment
+            .x_advances()
+            .iter()
+            .map(|advance| (advance * 20.0).round() / 20.0)
+            .collect::<Vec<_>>();
+        natural_twips += advances
+            .iter()
+            .map(|advance| (advance * 20.0) as i64)
+            .sum::<i64>();
+        quantized.push((*index, advances));
+    }
+    let other_width =
+        ink_width(line) - rich.iter().map(|(_, segment)| segment.width()).sum::<f64>();
+    let target_twips = ((line.available_width - other_width) * 20.0).round() as i64;
+    let twips = target_twips - natural_twips;
+    if twips <= 0 {
+        return result;
+    }
+    let base = twips / pool as i64;
+    let remainder = (twips % pool as i64) as usize;
+    let mut global_glyph = 0_usize;
+    for (index, mut advances) in quantized {
+        for (local, advance) in advances.iter_mut().enumerate() {
+            let gap = global_glyph + local;
+            if gap >= leading && gap < gaps {
+                let position = gap - leading;
+                let extra = base + i64::from(position >= pool - remainder);
+                *advance += extra as f64 / 20.0;
+            }
+        }
+        global_glyph += advances.len();
+        result[index] = Some(advances);
+    }
+    result
+}
+
+fn glyph_is_whitespace(segment: &oxml_layout::MultilingualTextSegment, glyph: usize) -> bool {
+    let characters = segment.text().chars().collect::<Vec<_>>();
+    let glyph = glyph as u32;
+    segment
+        .clusters()
+        .iter()
+        .find(|cluster| (cluster.glyph_start..cluster.glyph_end).contains(&glyph))
+        .is_some_and(|cluster| {
+            characters
+                .get(cluster.char_start as usize..cluster.char_end as usize)
+                .is_some_and(|characters| {
+                    !characters.is_empty()
+                        && characters.iter().all(|character| character.is_whitespace())
+                })
+        })
 }
 
 fn emit_segment(
@@ -1650,8 +1836,11 @@ fn emit_segment(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_multilingual_segment(
     segment: &oxml_layout::MultilingualTextSegment,
+    x_advances: Vec<f64>,
+    effective_width: f64,
     x: f64,
     baseline: f64,
     line_height: f64,
@@ -1667,7 +1856,7 @@ fn emit_multilingual_segment(
             rect: Rect {
                 x,
                 y: adjusted_baseline - base.ascent,
-                width: segment.width(),
+                width: effective_width,
                 height: line_height,
             },
             color,
@@ -1681,7 +1870,7 @@ fn emit_multilingual_segment(
         font_id: segment.font_id(),
         font_size: base.font_size,
         glyph_ids: segment.glyph_ids().to_vec(),
-        x_advances: segment.x_advances().to_vec(),
+        x_advances,
         y_advances: segment.y_advances().to_vec(),
         x_offsets: segment.x_offsets().to_vec(),
         y_offsets: segment.y_offsets().to_vec(),
@@ -1707,7 +1896,7 @@ fn emit_multilingual_segment(
         elements.push(PositionedElement::Line {
             start: Point { x, y },
             end: Point {
-                x: x + segment.width(),
+                x: x + effective_width,
                 y,
             },
             width: base.font_size / 18.0,
@@ -1720,7 +1909,7 @@ fn emit_multilingual_segment(
         elements.push(PositionedElement::Line {
             start: Point { x, y },
             end: Point {
-                x: x + segment.width(),
+                x: x + effective_width,
                 y,
             },
             width: base.font_size / 24.0,
@@ -1733,7 +1922,7 @@ fn emit_multilingual_segment(
             rect: Rect {
                 x,
                 y: adjusted_baseline - base.ascent,
-                width: segment.width(),
+                width: effective_width,
                 height: line_height,
             },
             url: url.clone(),
@@ -5606,7 +5795,15 @@ mod tests {
             let mut elements = Vec::new();
             let mut x = 20.0;
             for span in &spans {
-                emit_multilingual_segment(span, x, 80.0, 60.0, &mut elements);
+                emit_multilingual_segment(
+                    span,
+                    span.x_advances().to_vec(),
+                    span.width(),
+                    x,
+                    80.0,
+                    60.0,
+                    &mut elements,
+                );
                 x += span.width();
             }
             let ids = spans

@@ -805,6 +805,39 @@ impl TextAlignment {
     }
 }
 
+/// The five members of `ST_TextFontAlignType`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextFontAlignment {
+    Auto,
+    Top,
+    Center,
+    Baseline,
+    Bottom,
+}
+
+impl TextFontAlignment {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "t" => Some(Self::Top),
+            "ctr" => Some(Self::Center),
+            "base" => Some(Self::Baseline),
+            "b" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Top => "t",
+            Self::Center => "ctr",
+            Self::Baseline => "base",
+            Self::Bottom => "b",
+        }
+    }
+}
+
 /// DrawingML paragraph spacing in percentage text or centipoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TextSpacing {
@@ -2745,6 +2778,8 @@ pub struct CT_TextParagraphProperties {
     pub right_to_left: Option<bool>,
     /// `hangingPunct`: trailing East Asian punctuation may hang past the margin.
     pub hanging_punctuation: Option<bool>,
+    /// `fontAlgn`: vertical alignment of runs set in different fonts or sizes.
+    pub font_alignment: Option<TextFontAlignment>,
     pub line_spacing: Option<TextSpacing>,
     pub space_before: Option<TextSpacing>,
     pub space_after: Option<TextSpacing>,
@@ -2767,6 +2802,7 @@ impl PartialEq for CT_TextParagraphProperties {
             && self.alignment == other.alignment
             && self.right_to_left == other.right_to_left
             && self.hanging_punctuation == other.hanging_punctuation
+            && self.font_alignment == other.font_alignment
             && self.line_spacing == other.line_spacing
             && self.space_before == other.space_before
             && self.space_after == other.space_after
@@ -2879,6 +2915,7 @@ impl CT_TextParagraphProperties {
             alignment: parse_optional_enum(start, b"algn", TextAlignment::parse)?,
             right_to_left: parse_optional_bool(start, b"rtl")?,
             hanging_punctuation: parse_optional_bool(start, b"hangingPunct")?,
+            font_alignment: parse_optional_enum(start, b"fontAlgn", TextFontAlignment::parse)?,
             source_attributes: text_attribute_tokens(start)?,
             source_tag: std::str::from_utf8(start.name().as_ref())
                 .map_err(OxmlError::from)?
@@ -2893,6 +2930,7 @@ impl CT_TextParagraphProperties {
                     b"algn",
                     b"rtl",
                     b"hangingPunct",
+                    b"fontAlgn",
                 ],
             )?,
             ..Self::default()
@@ -3057,9 +3095,12 @@ impl CT_TextParagraphProperties {
         }
         push_optional_bool(&mut start, "rtl", self.right_to_left);
         push_optional_bool(&mut start, "hangingPunct", self.hanging_punctuation);
+        if let Some(value) = self.font_alignment {
+            start.push_attribute(("fontAlgn", value.as_str()));
+        }
         if self.source_attributes.is_empty() {
             for (name, value) in &self.raw_attributes {
-                if name != "rtl" && name != "hangingPunct" {
+                if name != "rtl" && name != "hangingPunct" && name != "fontAlgn" {
                     start.push_attribute((name.as_str(), value.as_str()));
                 }
             }
@@ -3072,6 +3113,7 @@ impl CT_TextParagraphProperties {
                 "algn",
                 "rtl",
                 "hangingPunct",
+                "fontAlgn",
             ];
             let preserved: Vec<String> = self
                 .source_attributes
@@ -4637,7 +4679,7 @@ mod tests {
 
     use super::{
         CT_TextCharacterProperties, CT_TextParagraph, CT_TextParagraphProperties, TextAlignment,
-        TextHyperlink, TextRun, TextSpace, TextSpacing,
+        TextFontAlignment, TextHyperlink, TextRun, TextSpace, TextSpacing,
     };
     use crate::color::ColorChoice;
     use crate::text::CT_TextBody;
@@ -4789,6 +4831,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(missing.hanging_punctuation, None);
+    }
+
+    #[test]
+    fn drawingml_font_align_attribute_becomes_typed() {
+        for (raw, expected) in [
+            ("auto", TextFontAlignment::Auto),
+            ("t", TextFontAlignment::Top),
+            ("ctr", TextFontAlignment::Center),
+            ("base", TextFontAlignment::Baseline),
+            ("b", TextFontAlignment::Bottom),
+        ] {
+            let xml = format!(
+                r#"<q:pPr xmlns:q="http://schemas.openxmlformats.org/drawingml/2006/main" marL="0" fontAlgn="{raw}"/>"#
+            );
+            let parsed = CT_TextParagraphProperties::from_xml(xml.as_bytes()).unwrap();
+            assert_eq!(parsed.font_alignment, Some(expected), "{raw}");
+            let serialized = String::from_utf8(parsed.to_xml().unwrap()).unwrap();
+            assert!(
+                serialized.contains(&format!("fontAlgn=\"{raw}\"")),
+                "{serialized}"
+            );
+            assert_eq!(serialized.matches("fontAlgn").count(), 1, "{serialized}");
+        }
+
+        let missing = CT_TextParagraphProperties::from_xml(
+            br#"<q:pPr xmlns:q="http://schemas.openxmlformats.org/drawingml/2006/main" marL="0"/>"#,
+        )
+        .unwrap();
+        assert_eq!(missing.font_alignment, None);
     }
 
     #[test]

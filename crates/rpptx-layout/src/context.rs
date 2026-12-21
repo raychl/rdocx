@@ -21,8 +21,8 @@ use oxml_drawing::table::{
 use oxml_drawing::text::{
     CT_TextBody, CT_TextBodyProperties, CT_TextCharacterProperties, CT_TextListStyle,
     Coordinate32Value, TextAlignment, TextAnchor as DrawingTextAnchor, TextAutofit,
-    TextBulletChoice, TextBulletSizeValue, TextFont, TextPointValue, TextRun, TextSpacing,
-    TextVertical as DrawingTextVertical, TextWrap,
+    TextBulletChoice, TextBulletSizeValue, TextFont, TextFontAlignment as DrawingTextFontAlignment,
+    TextPointValue, TextRun, TextSpacing, TextVertical as DrawingTextVertical, TextWrap,
 };
 use oxml_drawing::theme::CT_OfficeStyleSheet;
 use oxml_drawing::xfrm::CT_Transform2D;
@@ -51,7 +51,7 @@ use crate::{
     ResolvedSlideTextDirections, ResolvedTable, ResolvedTableBorder, ResolvedTableCell,
     ResolvedTableRow, ResolvedTextBody, ResolvedTextRun, ResolvedTextSpacing, ResolvedTileFlip,
     ResolvedTilePlacement, ScopedChartResources, ScopedHyperlinkTargets, ScopedMediaFailures,
-    ScopedMediaIds, TextAnchor, TextDirection, TextInsets,
+    ScopedMediaIds, TextAnchor, TextDirection, TextFontAlignment, TextInsets,
 };
 
 /// The producer part that supplied the effective background.
@@ -2563,6 +2563,7 @@ impl ResolveCtx<'_> {
                 space_before: resolved_text_spacing(paragraph_properties.space_before.as_ref()),
                 space_after: resolved_text_spacing(paragraph_properties.space_after.as_ref()),
                 hanging_punctuation: paragraph_properties.hanging_punctuation.unwrap_or(false),
+                font_alignment: paragraph_font_alignment(paragraph_properties.font_alignment),
                 bullet: paragraph_properties
                     .bullet
                     .as_ref()
@@ -3445,6 +3446,16 @@ fn paragraph_alignment(alignment: Option<TextAlignment>) -> ParagraphAlignment {
     }
 }
 
+fn paragraph_font_alignment(alignment: Option<DrawingTextFontAlignment>) -> TextFontAlignment {
+    match alignment.unwrap_or(DrawingTextFontAlignment::Auto) {
+        DrawingTextFontAlignment::Auto => TextFontAlignment::Auto,
+        DrawingTextFontAlignment::Top => TextFontAlignment::Top,
+        DrawingTextFontAlignment::Center => TextFontAlignment::Center,
+        DrawingTextFontAlignment::Baseline => TextFontAlignment::Baseline,
+        DrawingTextFontAlignment::Bottom => TextFontAlignment::Bottom,
+    }
+}
+
 fn paragraph_base_direction(right_to_left: Option<bool>) -> oxml_layout::TextDirection {
     match right_to_left {
         Some(true) => oxml_layout::TextDirection::RightToLeft,
@@ -3558,6 +3569,7 @@ if field.text.is_none()
                     space_before: resolved_text_spacing(paragraph_properties.space_before.as_ref()),
                     space_after: resolved_text_spacing(paragraph_properties.space_after.as_ref()),
                     hanging_punctuation: paragraph_properties.hanging_punctuation.unwrap_or(false),
+                font_alignment: paragraph_font_alignment(paragraph_properties.font_alignment),
                     bullet: paragraph_properties
                         .bullet
                         .as_ref()
@@ -5185,7 +5197,7 @@ mod tests {
         ResolvedParagraph, ResolvedRectAlignment, ResolvedRunStyle, ResolvedShape, ResolvedSlide,
         ResolvedTextRun, ResolvedTextSpacing, ResolvedTileFlip, ScopedChartResources,
         ScopedHyperlinkTargets, ScopedMediaFailures, ScopedMediaIds,
-        TextAnchor as ResolvedTextAnchor, TextDirection,
+        TextAnchor as ResolvedTextAnchor, TextDirection, TextFontAlignment,
     };
     use oxml_layout::{
         Color, Effect, FontManager, MediaId, Paint, PathCommand, Point, PositionedElement, Rect,
@@ -8094,6 +8106,7 @@ mod tests {
             space_before: None,
             space_after: None,
             hanging_punctuation: false,
+            font_alignment: TextFontAlignment::Auto,
             bullet: None,
             end_style: ResolvedRunStyle::default(),
             runs: Vec::new(),

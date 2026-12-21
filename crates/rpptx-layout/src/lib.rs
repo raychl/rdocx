@@ -355,6 +355,8 @@ pub struct ResolvedParagraph {
     /// `a:pPr/@hangingPunct`: trailing East Asian punctuation may hang past
     /// the line end instead of wrapping.
     pub hanging_punctuation: bool,
+    /// `a:pPr/@fontAlgn`: vertical alignment of runs in different fonts or sizes.
+    pub font_alignment: TextFontAlignment,
     pub bullet: Option<ResolvedBullet>,
     pub end_style: ResolvedRunStyle,
     pub runs: Vec<ResolvedTextRun>,
@@ -368,6 +370,17 @@ pub enum ParagraphAlignment {
     Right,
     Justified,
     Distributed,
+}
+
+/// `a:pPr/@fontAlgn`: how runs in different fonts or sizes share a line.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TextFontAlignment {
+    #[default]
+    Auto,
+    Top,
+    Center,
+    Baseline,
+    Bottom,
 }
 
 /// Concrete paragraph spacing as a font-relative fraction or typographic points.
