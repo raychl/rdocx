@@ -1242,29 +1242,45 @@ fn scale_segment(segment: &mut TextSegment, scale: f64) {
     }
 }
 
-/// Natural ascent share of the line's dominant run when it uses a CJK face
-/// (OS/2 CP932/936/949/950).
+/// Natural ascent share of the tallest run on a CJK line.
 ///
-/// The share comes from that face's own metrics, not the merged line extents:
-/// a line mixing SimSun (ascent 0.86, descent 0.14, gap 0.14) with Calibri
-/// (descent 0.25, natural height 1.22) would otherwise take the taller Latin
-/// descent and natural height and depress the share from 0.753 to 0.704.
+/// Only lines that contain a CJK face (OS/2 CP932/936/949/950) use this share.
+/// The share comes from the run with the tallest ascent (`ascent * size`) on
+/// the line, which need not be the CJK face itself: a line mixing SimSun
+/// (ascent 0.86, descent 0.14, gap 0.14) with Cambria or Microsoft YaHei
+/// follows the taller Latin face's ascent share (0.81 / 0.80), not SimSun's
+/// 0.753, and not the merged line extents whose longer descent would depress
+/// SimSun's share to 0.70.
 fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64> {
-    let (font_size, font_id) = line
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            LineItem::Text(segment) => Some((segment.font_size, segment.font_id)),
+    let mut has_cjk = false;
+    let mut tallest: Option<(f64, f64)> = None;
+    for item in &line.items {
+        let (font_size, font_id) = match item {
+            LineItem::Text(segment) => (segment.font_size, segment.font_id),
             LineItem::MultilingualText(segment) => {
-                Some((segment.base().font_size, segment.base().font_id))
+                (segment.base().font_size, segment.base().font_id)
             }
-            _ => None,
-        })
-        .filter(|(_, id)| font_manager.font_declares_cjk_codepage(*id))
-        .max_by(|a, b| a.0.total_cmp(&b.0))?;
-    let metrics = font_manager.metrics(font_id, font_size).ok()?;
-    let natural = metrics.ascent + metrics.descent + metrics.line_gap;
-    (natural > 0.0).then(|| (metrics.ascent / natural).clamp(0.0, 1.0))
+            _ => continue,
+        };
+        if font_manager.font_declares_cjk_codepage(font_id) {
+            has_cjk = true;
+        }
+        let Ok(metrics) = font_manager.metrics(font_id, font_size) else {
+            continue;
+        };
+        let natural = metrics.ascent + metrics.descent + metrics.line_gap;
+        if natural <= 0.0 {
+            continue;
+        }
+        let take = match tallest {
+            Some((ascent, _)) => metrics.ascent > ascent,
+            None => true,
+        };
+        if take {
+            tallest = Some((metrics.ascent, (metrics.ascent / natural).clamp(0.0, 1.0)));
+        }
+    }
+    has_cjk.then(|| tallest.map(|(_, share)| share)).flatten()
 }
 
 /// Distance from a line box's top to its baseline, where PowerPoint puts it.
@@ -1278,7 +1294,10 @@ fn cjk_ascent_share(line: &LayoutLine, font_manager: &FontManager) -> Option<f64
 /// CJK faces (CP932/936/949/950) instead pass their natural ascent share
 /// `ascent / (ascent + descent + line gap)` (e.g. Microsoft YaHei ≈ 0.80,
 /// Noto CJK ≈ 0.83), which matches WPS/PowerPoint East Asian layout where
-/// the Latin 3/4 share would raise the text several pixels.
+/// the Latin 3/4 share would raise the text several pixels. Single-spaced CJK
+/// lines also keep at least a quarter-em descent below the baseline: SimSun's
+/// own descent is only 0.14 em, and bottom-aligning it in a 1.2 em line box
+/// would push East Asian text about 3 px too low in centered cells and labels.
 fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>) -> f64 {
     let glyph_height = line.ascent + line.descent;
     let share = cjk_share.unwrap_or_else(|| {
@@ -1292,7 +1311,12 @@ fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>
     if line.height > single_height + 0.01 {
         proportional
     } else {
-        proportional.max(line.height - line.descent)
+        let descent = if cjk_share.is_some() {
+            line.descent.max(0.25 * single_height / SINGLE_SPACING_EM)
+        } else {
+            line.descent
+        };
+        proportional.max(line.height - descent)
     }
 }
 
@@ -5756,6 +5780,35 @@ mod tests {
         assert_close(
             baseline_offset(&mixed, 20.0 * 1.2, Some(share)),
             mixed.height * share,
+        );
+
+        // Single-spaced SimSun keeps a 0.25 em descent floor (1.2 - 0.25 =
+        // 0.95 em) instead of bottom-aligning its own 0.14 em descent at
+        // 1.06 em, which sits about 3 px too low at 14 pt.
+        let simsun = LayoutLine {
+            ascent: 220.0 / 256.0 * 14.0,
+            descent: 36.0 / 256.0 * 14.0,
+            line_gap: 36.0 / 256.0 * 14.0,
+            height: 14.0 * 1.2,
+            ..line.clone()
+        };
+        assert_close(
+            baseline_offset(&simsun, 14.0 * 1.2, Some(share)),
+            14.0 * 1.2 - 0.25 * 14.0,
+        );
+
+        // A single-spaced Microsoft YaHei line keeps its natural 0.80 share
+        // because the proportional baseline is still below that floor.
+        let yahei = LayoutLine {
+            ascent: 2167.0 / 2048.0 * 14.0,
+            descent: 536.0 / 2048.0 * 14.0,
+            line_gap: 0.0,
+            height: 14.0 * 1.2,
+            ..line.clone()
+        };
+        assert_close(
+            baseline_offset(&yahei, 14.0 * 1.2, Some(2167.0 / (2167.0 + 536.0))),
+            14.0 * 1.2 * 2167.0 / (2167.0 + 536.0),
         );
     }
 }
