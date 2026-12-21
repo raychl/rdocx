@@ -1346,8 +1346,36 @@ fn is_cjk_ideograph(character: char) -> bool {
 /// the baseline: SimSun's own descent is only 0.14 em, and bottom-aligning it
 /// in a 1.2 em line box would push East Asian text about 3 px too low in
 /// centered cells and labels.
+///
+/// WPS PDF exports place the baseline of two CJK families a little lower than
+/// that proportional share:
+///
+/// - Microsoft YaHei (natural share ≈ 0.80): `0.835 * height - 0.027 * size
+///   + 0.05` points (a 1.2 em line is `0.975 em + 0.05 pt`: 18 pt → 17.60 pt;
+///   125%/150% lines sit near 0.82 of the line height). The reference PDF for
+///   the PPTX corpus matches this within 0.05 pt across 10.5–66 pt.
+/// - Noto Sans SC (natural share ≈ 0.833): for line heights up to 1.75 em,
+///   `1.022 * height - 0.27 * size + 0.1` points (125% at 16 pt → 20.31 pt).
+///   Fixed line spacing far taller than the text (e.g. 40 pt at 18 pt, 2.2 em)
+///   stays near an 0.8075 share instead of extrapolating that slope.
+///
+/// SimSun/FangSong and faces whose natural share falls outside those bands keep
+/// the proportional rules above.
 fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>) -> f64 {
     let glyph_height = line.ascent + line.descent;
+    let font_size = single_height / SINGLE_SPACING_EM;
+    if let Some(natural) = cjk_share {
+        let height = line.height;
+        if (0.795..0.82).contains(&natural) {
+            return (0.835 * height - 0.027 * font_size + 0.05).max(0.0);
+        }
+        if natural >= 0.82 && height > single_height + 0.01 {
+            if height / font_size > 1.75 {
+                return 0.8075 * height;
+            }
+            return (1.022 * height - 0.27 * font_size + 0.1).max(0.0);
+        }
+    }
     let share = cjk_share.unwrap_or_else(|| {
         if glyph_height > 0.0 {
             (line.ascent / glyph_height).min(0.75)
@@ -6111,7 +6139,9 @@ mod tests {
         let latin = baseline_offset(&line, single, None);
         let cjk = baseline_offset(&line, single, Some(14.0 / 16.8));
         assert_close(latin, line.height * 0.75);
-        assert_close(cjk, line.height * (14.0 / 16.8));
+        // A Noto Sans SC-like 0.833 face on a tall (117%) line follows the
+        // WPS high-spacing formula rather than the plain natural share.
+        assert_close(cjk, line.height * 1.022 - 14.0 * 0.27 + 0.1);
 
         // CJK face with a non-zero line gap: a line taller than single spacing
         // keeps at least an 0.8 share (SimSun-like 220/256 ascent, 36/256
@@ -6158,8 +6188,8 @@ mod tests {
             14.0 * 1.2 - 0.25 * 14.0,
         );
 
-        // A single-spaced Microsoft YaHei line keeps its natural 0.80 share
-        // because the proportional baseline is still below that floor.
+        // A single-spaced Microsoft YaHei line follows the WPS YaHei formula
+        // 0.835 H - 0.027 size + 0.05 instead of its natural 0.80 share.
         let yahei = LayoutLine {
             ascent: 2167.0 / 2048.0 * 14.0,
             descent: 536.0 / 2048.0 * 14.0,
@@ -6169,7 +6199,41 @@ mod tests {
         };
         assert_close(
             baseline_offset(&yahei, 14.0 * 1.2, Some(2167.0 / (2167.0 + 536.0))),
-            14.0 * 1.2 * 2167.0 / (2167.0 + 536.0),
+            0.835 * 14.0 * 1.2 - 0.027 * 14.0 + 0.05,
+        );
+
+        // The same formula holds for a taller 125% YaHei line.
+        let yahei_125 = LayoutLine {
+            height: 16.0 * 1.2 * 1.25,
+            ..yahei.clone()
+        };
+        assert_close(
+            baseline_offset(&yahei_125, 16.0 * 1.2, Some(2167.0 / (2167.0 + 536.0))),
+            0.835 * 16.0 * 1.2 * 1.25 - 0.027 * 16.0 + 0.05,
+        );
+
+        // A Noto Sans SC (natural 0.833) 125% line follows the Noto formula.
+        let noto = LayoutLine {
+            ascent: 16.0,
+            descent: 3.2,
+            line_gap: 0.0,
+            height: 16.0 * 1.2 * 1.25,
+            ..line.clone()
+        };
+        assert_close(
+            baseline_offset(&noto, 16.0 * 1.2, Some(0.833)),
+            1.022 * 16.0 * 1.2 * 1.25 - 0.27 * 16.0 + 0.1,
+        );
+
+        // Fixed line spacing far taller than the text (40 pt at 18 pt, 2.2 em)
+        // stays at an 0.8075 share instead of extrapolating the Noto slope.
+        let noto_fixed = LayoutLine {
+            height: 40.0,
+            ..noto.clone()
+        };
+        assert_close(
+            baseline_offset(&noto_fixed, 18.0 * 1.2, Some(0.833)),
+            0.8075 * 40.0,
         );
     }
 }
