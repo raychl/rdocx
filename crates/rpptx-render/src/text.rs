@@ -1043,15 +1043,6 @@ fn stack_shaped_text(
     let mut y = content.y;
     let mut width = 0.0_f64;
     let mut width_fits = true;
-    // `fontAlgn="t"` top-aligns runs to a grid where WPS keeps the tallest
-    // Windows ascent seen so far as the line top: a line whose tallest ascent
-    // is shorter (a SimSun-only line after one with Calibri) shifts its
-    // content down by the difference, and later lines of the paragraph follow.
-    // The paragraph's nominal height stays on the grid, so the shift does not
-    // leak into the next paragraph's start. A non-top paragraph following the
-    // top-aligned one (even across empty paragraphs) keeps the final shift.
-    let mut previous_line_top: Option<f64> = None;
-    let mut carried_shift = 0.0;
 
     let last_paragraph = text.paragraphs.len().saturating_sub(1);
     for (index, (paragraph, (shaped_items, base_direction))) in
@@ -1069,35 +1060,14 @@ fn stack_shaped_text(
             line_spacing_reduction.unwrap_or(0.0),
         );
         let lines = break_multilingual_into_lines(&items, &params, font_manager, *base_direction)?;
-        let is_top = paragraph.font_alignment == TextFontAlignment::Top;
-        if !is_top {
-            previous_line_top = None;
-        }
-        let mut line_shift = if is_top { 0.0 } else { carried_shift };
-        let mut shifted_top_line = false;
-
         for line in &lines {
             width_fits &= ink_width(line) <= line.available_width + 0.01;
             let line_size = line_font_size(line).unwrap_or(font_size);
-            let line_top = is_top
-                .then(|| line_window_top(line, font_manager))
-                .flatten();
-            if let (Some(previous), Some(current)) = (previous_line_top, line_top)
-                && previous > current
-            {
-                line_shift += previous - current;
-            }
-            if let Some(top) = line_top {
-                previous_line_top = Some(top);
-                shifted_top_line = true;
-            }
-            let baseline = y
-                + line_shift
-                + baseline_offset(
-                    line,
-                    SINGLE_SPACING_EM * line_size,
-                    cjk_ascent_share(line, font_manager),
-                );
+            let baseline = y + baseline_offset(
+                line,
+                SINGLE_SPACING_EM * line_size,
+                cjk_ascent_share(line, font_manager),
+            );
             let element_start = elements.len();
             let shifts = font_alignment_shifts(line, paragraph.font_alignment, font_manager);
             let (start_x, occupied_width) = emit_line_items_with_shifts(
@@ -1114,7 +1084,7 @@ fn stack_shaped_text(
                 text: line_text(line),
                 bounds: Rect {
                     x: start_x,
-                    y: y + line_shift,
+                    y,
                     width: occupied_width,
                     height: line.height,
                 },
@@ -1124,14 +1094,6 @@ fn stack_shaped_text(
             width = width.max(occupied_width);
             y += line.height;
         }
-        if is_top {
-            if shifted_top_line {
-                carried_shift = line_shift;
-            }
-        } else {
-            carried_shift = line_shift;
-        }
-
         if index < last_paragraph || text.space_first_last_paragraph {
             y += paragraph_spacing(paragraph.space_after.as_ref(), font_size);
         }
@@ -1345,10 +1307,13 @@ fn is_cjk_ideograph(character: char) -> bool {
 /// CJK faces (CP932/936/949/950) instead pass their natural ascent share
 /// `ascent / (ascent + descent + line gap)` (e.g. Microsoft YaHei ≈ 0.80,
 /// Noto CJK ≈ 0.83), which matches WPS/PowerPoint East Asian layout where
-/// the Latin 3/4 share would raise the text several pixels. Single-spaced CJK
-/// lines also keep at least a quarter-em descent below the baseline: SimSun's
-/// own descent is only 0.14 em, and bottom-aligning it in a 1.2 em line box
-/// would push East Asian text about 3 px too low in centered cells and labels.
+/// the Latin 3/4 share would raise the text several pixels. A CJK line taller
+/// than single spacing keeps at least an 0.8 share: SimSun and FangSong report
+/// 0.753 through their 0.14 em line gap, yet WPS lays their 135%/150% lines at
+/// 0.8. Single-spaced CJK lines also keep at least a quarter-em descent below
+/// the baseline: SimSun's own descent is only 0.14 em, and bottom-aligning it
+/// in a 1.2 em line box would push East Asian text about 3 px too low in
+/// centered cells and labels.
 fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>) -> f64 {
     let glyph_height = line.ascent + line.descent;
     let share = cjk_share.unwrap_or_else(|| {
@@ -1360,7 +1325,12 @@ fn baseline_offset(line: &LayoutLine, single_height: f64, cjk_share: Option<f64>
     });
     let proportional = line.height * share;
     if line.height > single_height + 0.01 {
-        proportional
+        let share = if cjk_share.is_some() {
+            share.max(0.8)
+        } else {
+            share
+        };
+        line.height * share
     } else {
         let descent = if cjk_share.is_some() {
             line.descent.max(0.25 * single_height / SINGLE_SPACING_EM)
@@ -1517,26 +1487,12 @@ fn window_top(font_manager: &FontManager, font_id: oxml_layout::FontId, size: f6
         .map(|metrics| (metrics.ascent * 20.0).round() / 20.0)
 }
 
-/// Tallest Windows ascent among a line's runs, used by `fontAlgn="t"` pitch.
-fn line_window_top(line: &LayoutLine, font_manager: &FontManager) -> Option<f64> {
-    line.items
-        .iter()
-        .filter_map(|item| match item {
-            LineItem::Text(segment) => window_top(font_manager, segment.font_id, segment.font_size),
-            LineItem::MultilingualText(segment) => {
-                window_top(font_manager, segment.font_id(), segment.base().font_size)
-            }
-            _ => None,
-        })
-        .reduce(f64::max)
-}
-
 /// Per-run baseline shifts for `a:pPr/@fontAlgn`.
 ///
-/// `Top` aligns each run's OS/2 Windows ascent box with the line top, so a
-/// font with a taller box than the face that sets the baseline sits lower by
-/// the difference (Calibri under SimSun at 18 pt: 1.70 pt).
-/// The other values keep the shared baseline.
+/// `Top` top-aligns the runs to the tallest OS/2 Windows ascent box on the
+/// line: that run keeps the baseline chosen by [`baseline_offset`], and a font
+/// with a shorter box is lifted by the difference (SimSun under Calibri at
+/// 18 pt: 1.70 pt). The other values keep the shared baseline.
 fn font_alignment_shifts(
     line: &LayoutLine,
     alignment: TextFontAlignment,
@@ -1546,26 +1502,17 @@ fn font_alignment_shifts(
         return Vec::new();
     }
     let mut entries = Vec::with_capacity(line.items.len());
-    let mut reference: Option<(f64, f64)> = None;
     for item in &line.items {
-        let (font_id, size, ascent) = match item {
-            LineItem::Text(segment) => (Some(segment.font_id), segment.font_size, segment.ascent),
-            LineItem::MultilingualText(segment) => (
-                Some(segment.font_id()),
-                segment.base().font_size,
-                segment.base().ascent,
-            ),
-            _ => (None, 0.0, 0.0),
+        let (font_id, size) = match item {
+            LineItem::Text(segment) => (Some(segment.font_id), segment.font_size),
+            LineItem::MultilingualText(segment) => {
+                (Some(segment.font_id()), segment.base().font_size)
+            }
+            _ => (None, 0.0),
         };
-        let top = font_id.and_then(|id| window_top(font_manager, id, size));
-        entries.push(top);
-        if let Some(top) = top
-            && reference.is_none_or(|(tallest, _)| ascent > tallest)
-        {
-            reference = Some((ascent, top));
-        }
+        entries.push(font_id.and_then(|id| window_top(font_manager, id, size)));
     }
-    let Some((_, reference_top)) = reference else {
+    let Some(reference_top) = entries.iter().filter_map(|top| *top).reduce(f64::max) else {
         return Vec::new();
     };
     entries
@@ -6020,8 +5967,10 @@ mod tests {
         assert_close(latin, line.height * 0.75);
         assert_close(cjk, line.height * (14.0 / 16.8));
 
-        // CJK face with a non-zero line gap: the gap participates in the share
-        // (SimSun-like 220/256 ascent, 36/256 descent, 36/256 gap).
+        // CJK face with a non-zero line gap: a line taller than single spacing
+        // keeps at least an 0.8 share (SimSun-like 220/256 ascent, 36/256
+        // descent, 36/256 gap reports 0.753, but WPS lays its 135% lines at
+        // 0.8).
         let mut gapped = line.clone();
         gapped.ascent = 220.0 / 256.0 * 18.0;
         gapped.descent = 36.0 / 256.0 * 18.0;
@@ -6030,12 +5979,12 @@ mod tests {
         let share = 220.0 / (220.0 + 36.0 + 36.0);
         assert_close(
             baseline_offset(&gapped, 18.0 * 1.2, Some(share)),
-            gapped.height * share,
+            gapped.height * 0.8,
         );
 
         // A SimSun line mixed with Calibri has merged extents (ascent 0.859,
         // descent 0.25, natural 1.2207), but the baseline follows the CJK
-        // face's own 0.753 share instead of the merged 0.704.
+        // face's own share floored at 0.8 instead of the merged 0.704.
         let mixed = LayoutLine {
             ascent: 0.859375 * 20.0,
             descent: 0.25 * 20.0,
@@ -6045,7 +5994,7 @@ mod tests {
         };
         assert_close(
             baseline_offset(&mixed, 20.0 * 1.2, Some(share)),
-            mixed.height * share,
+            mixed.height * 0.8,
         );
 
         // Single-spaced SimSun keeps a 0.25 em descent floor (1.2 - 0.25 =
