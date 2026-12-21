@@ -1064,7 +1064,12 @@ fn stack_shaped_text(
         for line in &lines {
             width_fits &= ink_width(line) <= line.available_width + 0.01;
             let line_size = line_font_size(line).unwrap_or(font_size);
-            let baseline = y + baseline_offset(line, SINGLE_SPACING_EM * line_size);
+            let baseline = y
+                + baseline_offset(
+                    line,
+                    SINGLE_SPACING_EM * line_size,
+                    line_is_cjk(line, font_manager),
+                );
             let element_start = elements.len();
             let (start_x, occupied_width) = emit_line_items(
                 line,
@@ -1237,6 +1242,22 @@ fn scale_segment(segment: &mut TextSegment, scale: f64) {
     }
 }
 
+/// Whether the largest run on a line uses a CJK face (OS/2 CP932/936/949/950).
+fn line_is_cjk(line: &LayoutLine, font_manager: &FontManager) -> bool {
+    let primary = line
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            LineItem::Text(segment) => Some((segment.font_size, segment.font_id)),
+            LineItem::MultilingualText(segment) => {
+                Some((segment.base().font_size, segment.base().font_id))
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    primary.is_some_and(|(_, id)| font_manager.font_declares_cjk_codepage(id))
+}
+
 /// Distance from a line box's top to its baseline, where PowerPoint puts it.
 ///
 /// A line taller than single spacing puts its baseline three quarters of the
@@ -1244,10 +1265,24 @@ fn scale_segment(segment: &mut TextSegment, scale: f64) {
 /// line no taller than single spacing puts its descent at the bottom of the
 /// line, so it gives up space above the glyphs first, unless that lifts the
 /// baseline above the same share.
-fn baseline_offset(line: &LayoutLine, single_height: f64) -> f64 {
+///
+/// CJK faces (CP932/936/949/950) instead use their natural ascent share
+/// `ascent / (ascent + descent + line gap)`, which matches WPS/PowerPoint East
+/// Asian layout: CJK faces carry tall ascenders (Microsoft YaHei ≈ 0.80, Noto
+/// CJK ≈ 0.83) where the Latin 3/4 share would raise the text several pixels.
+fn baseline_offset(line: &LayoutLine, single_height: f64, cjk: bool) -> f64 {
     let glyph_height = line.ascent + line.descent;
     let share = if glyph_height > 0.0 {
-        (line.ascent / glyph_height).min(0.75)
+        if cjk {
+            let natural = glyph_height + line.line_gap;
+            if natural > 0.0 {
+                (line.ascent / natural).clamp(0.0, 1.0)
+            } else {
+                0.75
+            }
+        } else {
+            (line.ascent / glyph_height).min(0.75)
+        }
     } else {
         0.75
     };
@@ -5669,6 +5704,41 @@ mod tests {
                 width: 31.5,
                 height: 17.0
             }
+        );
+    }
+
+    #[test]
+    fn cjk_baseline_uses_natural_ascent_share() {
+        let line = LayoutLine {
+            items: Vec::new(),
+            width: 0.0,
+            ascent: 14.0,
+            descent: 2.8,
+            line_gap: 0.0,
+            height: 14.0 * 1.2 * 1.17,
+            indent_left: 0.0,
+            available_width: 100.0,
+            is_last: true,
+            forced_break_after: None,
+            hanging_punctuation_width: 0.0,
+        };
+        let single = 14.0 * 1.2;
+        let latin = baseline_offset(&line, single, false);
+        let cjk = baseline_offset(&line, single, true);
+        assert_close(latin, line.height * 0.75);
+        assert_close(cjk, line.height * (14.0 / 16.8));
+
+        // CJK face with a non-zero line gap: the gap participates in the share
+        // (SimSun-like 220/256 ascent, 36/256 descent, 36/256 gap).
+        let mut gapped = line.clone();
+        gapped.ascent = 220.0 / 256.0 * 18.0;
+        gapped.descent = 36.0 / 256.0 * 18.0;
+        gapped.line_gap = 36.0 / 256.0 * 18.0;
+        gapped.height = 18.0 * 1.2 * 1.35;
+        let share = 220.0 / (220.0 + 36.0 + 36.0);
+        assert_close(
+            baseline_offset(&gapped, 18.0 * 1.2, true),
+            gapped.height * share,
         );
     }
 }

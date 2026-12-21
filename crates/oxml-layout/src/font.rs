@@ -1277,12 +1277,20 @@ fn face_style_adjustment(
         }
         selected
     };
+    let weight_axis = axis(b"wght");
     let genuine_bold = if bold {
-        match axis(b"wght") {
+        match weight_axis {
             Some(weight) => select(*b"wght", weight, 700.0) >= 700.0,
             None => face.is_bold() || face.weight().to_number() >= 700,
         }
     } else {
+        if let Some(weight) = weight_axis {
+            // A variable font's default instance is not necessarily the regular
+            // weight (e.g. Noto CJK variable fonts default to Thin/ExtraLight).
+            // Regular requests select the 400 instance explicitly instead of
+            // inheriting the axis default.
+            select(*b"wght", weight, 400.0);
+        }
         false
     };
     let mut genuine_italic = face.style() != ttf_parser::Style::Normal;
@@ -3286,6 +3294,15 @@ impl FontManager {
         }
 
         Ok(font_id)
+    }
+
+    /// Whether the resolved face declares CJK OS/2 code page coverage
+    /// (CP932/936/949/950).
+    pub fn font_declares_cjk_codepage(&self, font_id: FontId) -> bool {
+        self.get_font(font_id)
+            .ok()
+            .and_then(|font| font.word_line)
+            .is_some_and(|units| units.cjk)
     }
 
     /// Get font metrics at a given size in points.
