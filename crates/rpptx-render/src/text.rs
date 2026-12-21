@@ -1060,16 +1060,23 @@ fn stack_shaped_text(
             line_spacing_reduction.unwrap_or(0.0),
         );
         let lines = break_multilingual_into_lines(&items, &params, font_manager, *base_direction)?;
+        let line_tops: Vec<Option<f64>> = if paragraph.font_alignment == TextFontAlignment::Top {
+            lines
+                .iter()
+                .map(|line| line_window_top(line, font_manager))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        for line in &lines {
+        for (line_index, line) in lines.iter().enumerate() {
             width_fits &= ink_width(line) <= line.available_width + 0.01;
             let line_size = line_font_size(line).unwrap_or(font_size);
-            let baseline = y
-                + baseline_offset(
-                    line,
-                    SINGLE_SPACING_EM * line_size,
-                    cjk_ascent_share(line, font_manager),
-                );
+            let baseline = y + baseline_offset(
+                line,
+                SINGLE_SPACING_EM * line_size,
+                cjk_ascent_share(line, font_manager),
+            );
             let element_start = elements.len();
             let shifts = font_alignment_shifts(line, paragraph.font_alignment, font_manager);
             let (start_x, occupied_width) = emit_line_items_with_shifts(
@@ -1095,6 +1102,18 @@ fn stack_shaped_text(
             });
             width = width.max(occupied_width);
             y += line.height;
+            // `fontAlgn="t"` top-aligns runs to a grid shared by the whole
+            // paragraph. WPS gives a line whose tallest Windows ascent falls
+            // short of the previous line's (a SimSun-only line after a line
+            // with Calibri) the difference on top of the nominal pitch, so
+            // mixed-to-SimSun pitches are 1.70 pt longer at 18 pt.
+            if paragraph.font_alignment == TextFontAlignment::Top
+                && let Some(Some(top)) = line_tops.get(line_index)
+                && let Some(Some(next_top)) = line_tops.get(line_index + 1)
+                && top > next_top
+            {
+                y += top - next_top;
+            }
         }
 
         if index < last_paragraph || text.space_first_last_paragraph {
@@ -1472,12 +1491,34 @@ fn emit_line_items(
     emit_line_items_with_shifts(line, alignment, content_x, baseline, &[], elements)
 }
 
+/// OS/2 Windows ascent top of one run, rounded to WPS's 1/20 pt grid.
+fn window_top(font_manager: &FontManager, font_id: oxml_layout::FontId, size: f64) -> Option<f64> {
+    font_manager
+        .window_line_metrics(font_id, size)
+        .ok()
+        .map(|metrics| (metrics.ascent * 20.0).round() / 20.0)
+}
+
+/// Tallest Windows ascent among a line's runs, used by `fontAlgn="t"` pitch.
+fn line_window_top(line: &LayoutLine, font_manager: &FontManager) -> Option<f64> {
+    line.items
+        .iter()
+        .filter_map(|item| match item {
+            LineItem::Text(segment) => window_top(font_manager, segment.font_id, segment.font_size),
+            LineItem::MultilingualText(segment) => {
+                window_top(font_manager, segment.font_id(), segment.base().font_size)
+            }
+            _ => None,
+        })
+        .reduce(f64::max)
+}
+
 /// Per-run baseline shifts for `a:pPr/@fontAlgn`.
 ///
 /// `Top` aligns each run's OS/2 Windows ascent box with the line top, so a
 /// font with a taller box than the face that sets the baseline sits lower by
-/// the difference (Calibri under SimSun at 18 pt: 1.67 pt). The other values
-/// keep the shared baseline.
+/// the difference (Calibri under SimSun at 18 pt: 1.70 pt).
+/// The other values keep the shared baseline.
 fn font_alignment_shifts(
     line: &LayoutLine,
     alignment: TextFontAlignment,
@@ -1498,9 +1539,7 @@ fn font_alignment_shifts(
             ),
             _ => (None, 0.0, 0.0),
         };
-        let top = font_id
-            .and_then(|id| font_manager.window_line_metrics(id, size).ok())
-            .map(|metrics| metrics.ascent);
+        let top = font_id.and_then(|id| window_top(font_manager, id, size));
         entries.push(top);
         if let Some(top) = top
             && reference.is_none_or(|(tallest, _)| ascent > tallest)
