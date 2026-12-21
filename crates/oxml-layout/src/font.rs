@@ -1311,6 +1311,42 @@ fn face_style_adjustment(
     (variations, bold && !genuine_bold, italic && !genuine_italic)
 }
 
+/// Whether `face` draws `ch`, including Microsoft symbol cmaps (platform 3,
+/// encoding 0) that store legacy symbol codes at U+F000..U+F0FF.
+fn face_covers_char(face: &ttf_parser::Face, ch: char) -> bool {
+    if face.glyph_index(ch).is_some() {
+        return true;
+    }
+    let code = u32::from(ch);
+    if !(code <= 0xff || (0xf000..=0xf0ff).contains(&code)) {
+        return false;
+    }
+    let Some(cmap) = face.tables().cmap else {
+        return false;
+    };
+    cmap.subtables.into_iter().any(|subtable| {
+        subtable.platform_id == ttf_parser::PlatformId::Windows
+            && subtable.encoding_id == 0
+            && (subtable.glyph_index(code).is_some()
+                || (code <= 0xff && subtable.glyph_index(0xf000 + code).is_some()))
+    })
+}
+
+/// Symbol-picture families are not bolded with a synthetic stroke: WPS keeps
+/// Wingdings glyphs as they are even for bold requests.
+fn symbol_font_family(family: &str) -> bool {
+    matches!(
+        family.to_ascii_lowercase().as_str(),
+        "wingdings"
+            | "wingdings 2"
+            | "wingdings 3"
+            | "webdings"
+            | "symbol"
+            | "marlett"
+            | "mt extra"
+    )
+}
+
 /// A face's line metrics as Windows reports them to Word, in design units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WordLineUnits {
@@ -2904,7 +2940,7 @@ impl FontManager {
         let mut seen = HashSet::new();
         text.chars()
             .filter(|&ch| !ch.is_whitespace() && !ch.is_control())
-            .filter(|&ch| face.glyph_index(ch).is_none())
+            .filter(|&ch| !face_covers_char(&face, ch))
             .filter(|&ch| seen.insert(ch))
             .collect()
     }
@@ -2913,7 +2949,7 @@ impl FontManager {
     fn covers(&self, idx: usize, ch: char) -> bool {
         let font = &self.fonts[idx];
         ttf_parser::Face::parse(&font.data, font.face_index)
-            .map(|face| face.glyph_index(ch).is_some())
+            .map(|face| face_covers_char(&face, ch))
             .unwrap_or(false)
     }
 
@@ -3286,6 +3322,9 @@ impl FontManager {
                     .unwrap_or_else(|| family_name.to_string())
             })
             .unwrap_or_else(|| family_name.to_string());
+        let synthetic_bold = synthetic_bold
+            && !symbol_font_family(&actual_family)
+            && !symbol_font_family(family_name);
 
         let idx = self.fonts.len();
         self.fonts.push(LoadedFont {
@@ -10106,5 +10145,110 @@ for feature in ['smcp=0','smcp=1']:
             "solidus inside an alphanumeric token must not break: {breaks:?}"
         );
         assert!(breaks.contains(&17), "Latin to CJK may break: {breaks:?}");
+    }
+
+    /// A minimal TrueType face whose only cmap subtable is a Microsoft symbol
+    /// cmap (platform 3, encoding 0) mapping `legacy` to glyph 1.
+    fn synthetic_symbol_cmap_font(legacy: u16) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&750u16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-250i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&32u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&legacy.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&legacy.to_be_bytes());
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.wrapping_sub(legacy).to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut data = vec![0u8; 12];
+        data[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        data[4..6].copy_from_slice(&4u16.to_be_bytes());
+        data[6..8].copy_from_slice(&64u16.to_be_bytes());
+        data[8..10].copy_from_slice(&2u16.to_be_bytes());
+        let mut offset = 12u32 + 4 * 16;
+        for (tag, table) in [
+            (*b"cmap", &cmap),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"maxp", &maxp),
+        ] {
+            data.extend_from_slice(&tag);
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(&offset.to_be_bytes());
+            data.extend_from_slice(&(table.len() as u32).to_be_bytes());
+            offset += (table.len() as u32).div_ceil(4) * 4;
+        }
+        for (_, table) in [
+            (*b"cmap", &cmap),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"maxp", &maxp),
+        ] {
+            data.extend_from_slice(table);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn symbol_cmap_coverage_reads_windows_symbol_codes() {
+        let data = synthetic_symbol_cmap_font(0xF06E);
+        let face = ttf_parser::Face::parse(&data, 0).expect("synthetic symbol face parses");
+        assert!(
+            face.glyph_index('n').is_none(),
+            "generic unicode lookup ignores symbol subtables"
+        );
+        assert!(face_covers_char(&face, 'n'));
+        assert!(face_covers_char(&face, '\u{F06E}'));
+        assert!(!face_covers_char(&face, 'o'));
+        assert!(!face_covers_char(&face, '中'));
+    }
+
+    #[test]
+    fn symbol_font_families_skip_synthetic_bold() {
+        for family in [
+            "Wingdings",
+            "WINGDINGS 2",
+            "Wingdings 3",
+            "Webdings",
+            "Symbol",
+            "Marlett",
+            "MT Extra",
+        ] {
+            assert!(symbol_font_family(family), "{family}");
+        }
+        assert!(!symbol_font_family("Wingdings 9"));
+        assert!(!symbol_font_family("Calibri"));
+        assert!(!symbol_font_family("宋体"));
     }
 }
