@@ -4628,7 +4628,9 @@ impl Presentation {
             parsed,
         )?;
 
-        let mut slides = Vec::with_capacity(presentation.slide_ids.len());
+        let mut slides: Vec<Option<Arc<SlideRecord>>> =
+            Vec::with_capacity(presentation.slide_ids.len());
+        let mut pending_slides: Vec<(usize, String, &[u8])> = Vec::new();
         for slide_id in &presentation.slide_ids {
             let relationship = presentation_id_lookup
                 .as_ref()
@@ -4651,26 +4653,35 @@ impl Presentation {
             if let Some(record) =
                 parsed.and_then(|parsed| parsed.slide(&package, &slide_part, slide_id.id))
             {
-                slides.push(record);
+                slides.push(Some(record));
                 continue;
             }
-            note_commit_work(|work| work.parsed += 1);
             let slide_xml = required_part(&package, package_lookup.as_ref(), &slide_part)?;
-            let slide = CT_Slide::from_xml(slide_xml).map_err(|error| Error::MalformedPart {
+            pending_slides.push((slides.len(), slide_part, slide_xml));
+            slides.push(None);
+        }
+        let parsed_slides = parse_slide_parts(pending_slides);
+        for (index, slide_part, slide_result) in parsed_slides {
+            let slide = slide_result.map_err(|message| Error::MalformedPart {
                 part_name: slide_part.clone(),
-                message: error.to_string(),
+                message,
             })?;
+            note_commit_work(|work| work.parsed += 1);
             let notes = resolve_notes(&package, package_lookup.as_ref(), &slide_part)?;
             let comments =
                 resolve_comments(&package, package_lookup.as_ref(), &slide_part, &slide)?;
-            slides.push(Arc::new(SlideRecord {
-                id: slide_id.id,
+            slides[index] = Some(Arc::new(SlideRecord {
+                id: presentation.slide_ids[index].id,
                 part_name: slide_part,
                 slide,
                 notes,
                 comments,
             }));
         }
+        let slides: Vec<Arc<SlideRecord>> = slides
+            .into_iter()
+            .map(|record| record.expect("every slide record is resolved"))
+            .collect();
         validate_collaboration_model(&comment_authors, &slides).map_err(|message| {
             Error::MalformedPart {
                 part_name: presentation_part.clone(),
@@ -23430,6 +23441,65 @@ fn resolve_comment_authors(
     Ok((Some(part_name), authors))
 }
 
+/// Runs independent CPU-bound work across available cores, returning results
+/// in the caller's item order.
+fn parallel_map<T, R>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(items.len());
+        if workers > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots = items
+                .iter()
+                .map(|_| std::sync::Mutex::new(None))
+                .collect::<Vec<_>>();
+            let work_ref = &work;
+            let next_ref = &next;
+            let slots_ref = &slots;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(move || loop {
+                        let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            break;
+                        };
+                        let result = work_ref(item);
+                        *slots_ref[index].lock().unwrap() = Some(result);
+                    });
+                }
+            });
+            return slots
+                .into_iter()
+                .map(|slot| slot.into_inner().unwrap().expect("every item is mapped"))
+                .collect();
+        }
+    }
+    items.iter().map(work).collect()
+}
+
+/// Parses independent slide parts, spreading the work across available cores
+/// while keeping the caller's slide order in the returned records.
+fn parse_slide_parts(
+    pending: Vec<(usize, String, &[u8])>,
+) -> Vec<(usize, String, std::result::Result<CT_Slide, String>)> {
+    let parsed = parallel_map(&pending, |(_, _, xml)| {
+        CT_Slide::from_xml(xml).map_err(|error| error.to_string())
+    });
+    pending
+        .into_iter()
+        .zip(parsed)
+        .map(|((index, part, _), result)| (index, part, result))
+        .collect()
+}
+
 fn resolve_comments(
     package: &OpcPackage,
     lookup: Option<&PackageLookup<'_>>,
@@ -30328,6 +30398,79 @@ fn prepare_render_context(
     )
 }
 
+/// Validates every scoped image relationship ahead of the per-slide loop so
+/// independent media decodes can run in parallel. Missing or malformed slide
+/// relationships are skipped here; the per-slide loop still reports them.
+#[cfg(feature = "render")]
+fn prevalidate_render_media(
+    package: &OpcPackage,
+    presentation_part: &str,
+    presentation: &CT_Presentation,
+    presentation_relationships: &Relationships,
+) -> MediaValidationCache {
+    let mut unique: HashMap<(MediaId, String), &[u8]> = HashMap::new();
+    for slide_id in &presentation.slide_ids {
+        let Some(slide_relationship) =
+            presentation_relationships.get_by_id(&slide_id.relationship_id)
+        else {
+            continue;
+        };
+        if slide_relationship.rel_type != rel_types::SLIDE
+            || slide_relationship
+                .target_mode
+                .as_deref()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
+        {
+            continue;
+        }
+        let slide_part =
+            OpcPackage::resolve_rel_target(presentation_part, &slide_relationship.target);
+        let Ok(layout_part) = render_related_part(package, &slide_part, rel_types::SLIDE_LAYOUT)
+        else {
+            continue;
+        };
+        let Ok(master_part) = render_related_part(package, &layout_part, rel_types::SLIDE_MASTER)
+        else {
+            continue;
+        };
+        for part in [&slide_part, &layout_part, &master_part] {
+            let Some(relationships) = package.get_part_rels(part) else {
+                continue;
+            };
+            for relationship in &relationships.items {
+                if relationship.rel_type != rel_types::IMAGE
+                    || relationship
+                        .target_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case("external"))
+                {
+                    continue;
+                }
+                let target = OpcPackage::resolve_rel_target(part, &relationship.target);
+                let Some(bytes) = package.get_part(&target) else {
+                    continue;
+                };
+                let content_type = package
+                    .content_types
+                    .content_type_for(&target)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let media_id = MediaId::from_bytes(bytes);
+                unique.entry((media_id, content_type)).or_insert(bytes);
+            }
+        }
+    }
+    let entries = unique.into_iter().collect::<Vec<_>>();
+    let results = parallel_map(&entries, |((_, content_type), bytes)| {
+        render_compatible_media(bytes, content_type)
+    });
+    entries
+        .into_iter()
+        .zip(results)
+        .map(|(((media_id, content_type), _), result)| ((media_id, content_type), result))
+        .collect()
+}
+
 #[cfg(feature = "render")]
 fn prepare_render_context_with_slide_records(
     package: &OpcPackage,
@@ -30358,7 +30501,8 @@ fn prepare_render_context_with_slide_records(
         .ok_or_else(|| render_failure("presentation relationships are missing"))?;
 
     let mut media = HashMap::new();
-    let mut media_validation_cache = MediaValidationCache::new();
+    let mut media_validation_cache =
+        prevalidate_render_media(package, &presentation_part, &presentation, presentation_relationships);
     let mut layout_models: HashMap<String, CT_SlideLayout> = HashMap::new();
     let mut master_models: HashMap<String, CT_SlideMaster> = HashMap::new();
     let mut theme_models: HashMap<String, CT_OfficeStyleSheet> = HashMap::new();
