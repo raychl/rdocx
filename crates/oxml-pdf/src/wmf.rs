@@ -83,16 +83,13 @@ struct Pen {
 }
 
 #[derive(Clone)]
-struct Font {
-    height: f64,
-    bold: bool,
+pub(crate) struct Font {
+    pub(crate) height: f64,
+    pub(crate) bold: bool,
     /// The requested `lfWeight` (400 when absent), compared with the real
     /// face weight of caller fonts.
-    weight: u16,
-    /// Whether the selected face is itself bold, so a synthetic widening is
-    /// only added when GDI would have simulated it.
-    bold_face: bool,
-    face_probe: String,
+    pub(crate) weight: u16,
+    pub(crate) face_probe: String,
 }
 
 #[derive(Clone)]
@@ -135,11 +132,190 @@ impl Default for State {
 }
 
 /// One caller font face parsed once per metafile.
-struct FaceEntry<'a> {
+pub(crate) struct FaceEntry<'a> {
     face: ttf_parser::Face<'a>,
     font: &'a FontData,
     units: f32,
-    family: Option<String>,
+    families: Vec<String>,
+}
+
+pub(crate) fn build_face_entries<'a>(fonts: &'a [FontData]) -> Vec<FaceEntry<'a>> {
+    let mut faces = Vec::new();
+    for font in fonts {
+        let Ok(face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
+            continue;
+        };
+        let families = face
+            .names()
+            .into_iter()
+            .filter(|name| {
+                name.name_id == ttf_parser::name_id::FAMILY
+                    || name.name_id == ttf_parser::name_id::FULL_NAME
+            })
+            .filter_map(|name| name.to_string())
+            .collect();
+        faces.push(FaceEntry {
+            units: f32::from(face.units_per_em()).max(1.0),
+            face,
+            font,
+            families,
+        });
+    }
+    faces
+}
+
+/// Whether a requested family names `candidate` directly or through a
+/// standard metric-compatible/alias pair.
+fn family_matches(requested: &str, candidate: &str) -> bool {
+    let requested = requested.trim().to_lowercase();
+    let candidate = candidate.trim().to_lowercase();
+    requested == candidate
+        || matches!(
+            (requested.as_str(), candidate.as_str()),
+            ("calibri", "carlito")
+                | ("carlito", "calibri")
+                | ("cambria", "caladea")
+                | ("caladea", "cambria")
+                | ("microsoft yahei", "微软雅黑")
+                | ("微软雅黑", "microsoft yahei")
+                | ("simsun", "宋体")
+                | ("宋体", "simsun")
+                | ("simhei", "黑体")
+                | ("黑体", "simhei")
+                | ("kaiti", "楷体")
+                | ("楷体", "kaiti")
+                | ("fangsong", "仿宋")
+                | ("仿宋", "fangsong")
+        )
+}
+
+fn pick_face(faces: &[FaceEntry<'_>], font: &Font, chars: &[char]) -> Option<usize> {
+    let requested = font.face_probe.trim().to_lowercase();
+    let mut best: Option<(i64, usize)> = None;
+    for (index, entry) in faces.iter().enumerate() {
+        let covered = chars
+            .iter()
+            .filter(|ch| entry.face.glyph_index(**ch).is_some())
+            .count();
+        if covered == 0 {
+            continue;
+        }
+        let mut score = covered as i64 * 100;
+        // A matched explicit request outranks any weight or coverage bonus
+        // so caller fonts listed under the requested family are preferred.
+        if !requested.is_empty()
+            && entry
+                .families
+                .iter()
+                .any(|family| family_matches(&requested, family))
+        {
+            score += 1_000_000;
+        }
+        // Otherwise prefer the face whose real weight is nearest to the
+        // requested one; a caller `bold` flag alone cannot distinguish a
+        // CJK family's regular and bold faces.
+        let actual = entry.face.weight().to_number();
+        let requested_weight = if font.weight == 0 { 400 } else { font.weight };
+        let distance = (i32::from(actual) - i32::from(requested_weight)).abs() as i64;
+        score -= distance.min(900);
+        if entry.font.bold == font.bold {
+            score += 5;
+        }
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+/// Advance widths for a run from the face that [`draw_metafile_text`] picks.
+pub(crate) fn glyph_advances(
+    faces: &[FaceEntry<'_>],
+    font: &Font,
+    chars: &[char],
+    size: f32,
+) -> Option<Vec<f32>> {
+    let index = pick_face(faces, font, chars)?;
+    let scale = size / faces[index].units;
+    let face = &faces[index].face;
+    Some(
+        chars
+            .iter()
+            .map(|ch| {
+                face.glyph_index(*ch)
+                    .and_then(|glyph| face.glyph_hor_advance(glyph))
+                    .map(|advance| f32::from(advance) * scale)
+                    .unwrap_or(size)
+            })
+            .collect(),
+    )
+}
+
+/// Rasterize one run of metafile text outlines with caller faces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_metafile_text(
+    pixmap: &mut tiny_skia::Pixmap,
+    faces: &[FaceEntry<'_>],
+    font: &Font,
+    chars: &[char],
+    advances: &[f32],
+    size: f32,
+    colour: tiny_skia::Color,
+    start_x: f32,
+    baseline: f32,
+    clip: Option<&tiny_skia::Mask>,
+) -> bool {
+    let Some(best) = pick_face(faces, font, chars) else {
+        return false;
+    };
+    let bold_face = faces[best].face.weight().to_number() >= 600;
+    let scale = size / faces[best].units;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(colour);
+    paint.anti_alias = true;
+    let face = &faces[best].face;
+    let mut pen_x = start_x;
+    let mut drew = false;
+    for (index, ch) in chars.iter().enumerate() {
+        if let Some(glyph) = face.glyph_index(*ch) {
+            let mut builder = OutlinePath::new();
+            if face.outline_glyph(glyph, &mut builder).is_some()
+                && let Some(path) = builder.finish()
+            {
+                let transform =
+                    tiny_skia::Transform::from_row(scale, 0.0, 0.0, -scale, pen_x, baseline);
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    tiny_skia::FillRule::Winding,
+                    transform,
+                    clip,
+                );
+                // WPS/Office embeds a bold request against a regular face in
+                // some WMFs; a 1/24-em offset widen matches GDI's simulation.
+                if font.bold && !bold_face {
+                    let bold_transform = tiny_skia::Transform::from_row(
+                        scale,
+                        0.0,
+                        0.0,
+                        -scale,
+                        pen_x + size / 24.0,
+                        baseline,
+                    );
+                    pixmap.fill_path(
+                        &path,
+                        &paint,
+                        tiny_skia::FillRule::Winding,
+                        bold_transform,
+                        clip,
+                    );
+                }
+                drew = true;
+            }
+        }
+        pen_x += advances.get(index).copied().unwrap_or(size);
+    }
+    drew
 }
 
 struct Player<'a> {
@@ -335,7 +511,6 @@ impl<'a> Player<'a> {
                     height,
                     bold,
                     weight,
-                    bold_face: false,
                     face_probe: probe,
                 }));
             }
@@ -464,13 +639,11 @@ impl<'a> Player<'a> {
         } else {
             mapped_y + size
         };
-        let Some(best) = self.pick_face(&font, &chars) else {
+        let Some(best) = pick_face(&self.faces, &font, &chars) else {
             return;
         };
-        let bold_face = self.faces[best].face.weight().to_number() >= 600;
-        let font = Font { bold_face, ..font };
-        let face = &self.faces[best].face;
         let scale = size / self.faces[best].units;
+        let face = &self.faces[best].face;
         let advances: Vec<f32> = chars
             .iter()
             .enumerate()
@@ -485,95 +658,27 @@ impl<'a> Player<'a> {
             })
             .collect();
         let total: f32 = advances.iter().sum();
-        let mut pen_x = start_x
+        let start_x = start_x
             - match self.state.text_align & 0x0006 {
                 0x0006 => total / 2.0,
                 0x0002 => total,
                 _ => 0.0,
             };
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(self.state.text_colour);
-        paint.anti_alias = true;
         let clip = self.state.clip.clone();
-        let face = &self.faces[best].face;
-        for (index, ch) in chars.iter().enumerate() {
-            let Some(glyph) = face.glyph_index(*ch) else {
-                pen_x += advances[index];
-                continue;
-            };
-            let mut builder = OutlinePath::new();
-            if face.outline_glyph(glyph, &mut builder).is_some()
-                && let Some(path) = builder.finish()
-            {
-                let transform =
-                    tiny_skia::Transform::from_row(scale, 0.0, 0.0, -scale, pen_x, baseline);
-                self.pixmap.fill_path(
-                    &path,
-                    &paint,
-                    tiny_skia::FillRule::Winding,
-                    transform,
-                    clip.as_ref(),
-                );
-                // WPS/Office embeds a bold request against a regular face in
-                // some WMFs; a 1/24-em offset widen matches GDI's simulation.
-                if font.bold && !font.bold_face {
-                    let bold_transform = tiny_skia::Transform::from_row(
-                        scale,
-                        0.0,
-                        0.0,
-                        -scale,
-                        pen_x + size / 24.0,
-                        baseline,
-                    );
-                    self.pixmap.fill_path(
-                        &path,
-                        &paint,
-                        tiny_skia::FillRule::Winding,
-                        bold_transform,
-                        clip.as_ref(),
-                    );
-                }
-                self.drew = true;
-            }
-            pen_x += advances[index];
+        if draw_metafile_text(
+            &mut self.pixmap,
+            &self.faces,
+            &font,
+            &chars,
+            &advances,
+            size,
+            self.state.text_colour,
+            start_x,
+            baseline,
+            clip.as_ref(),
+        ) {
+            self.drew = true;
         }
-    }
-
-    fn pick_face(&self, font: &Font, chars: &[char]) -> Option<usize> {
-        let requested = font.face_probe.to_lowercase();
-        let mut best: Option<(i64, usize)> = None;
-        for (index, entry) in self.faces.iter().enumerate() {
-            let covered = chars
-                .iter()
-                .filter(|ch| entry.face.glyph_index(**ch).is_some())
-                .count();
-            if covered == 0 {
-                continue;
-            }
-            let mut score = covered as i64 * 100;
-            // A matched explicit request outranks any weight or coverage bonus
-            // so caller fonts listed under the requested family are preferred.
-            if let Some(family) = &entry.family
-                && !requested.is_empty()
-                && family.to_lowercase() == requested
-            {
-                score += 1_000_000;
-            }
-            // Otherwise prefer the face whose real weight is nearest to the
-            // requested one; a caller `bold` flag alone cannot distinguish a
-            // CJK family's regular and bold faces.
-            let actual = entry.face.weight().to_number();
-            let requested_weight = if font.weight == 0 { 400 } else { font.weight };
-            let distance = (i32::from(actual) - i32::from(requested_weight)).abs() as i64;
-            score -= distance.min(900);
-            if entry.font.bold == font.bold {
-                score += 5;
-            }
-            if best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, index));
-            }
-        }
-        best.map(|(_, index)| index)
     }
 }
 
@@ -687,27 +792,7 @@ pub(crate) fn decode_wmf(data: &[u8], fonts: &[FontData]) -> Option<DecodedImage
         return None;
     }
     let fallback_unit = (f64::from(out_w) / logical_w, f64::from(out_h) / logical_h);
-    let mut faces = Vec::new();
-    for font in fonts {
-        let Ok(face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
-            continue;
-        };
-        let family = face
-            .names()
-            .into_iter()
-            .filter(|name| {
-                name.name_id == ttf_parser::name_id::FAMILY
-                    || name.name_id == ttf_parser::name_id::FULL_NAME
-            })
-            .filter_map(|name| name.to_string())
-            .next();
-        faces.push(FaceEntry {
-            units: f32::from(face.units_per_em()).max(1.0),
-            face,
-            font,
-            family,
-        });
-    }
+    let faces = build_face_entries(fonts);
     let pixmap = tiny_skia::Pixmap::new(out_w, out_h)?;
     let mut player = Player {
         state: State::default(),
@@ -760,6 +845,121 @@ pub(crate) fn decode_wmf(data: &[u8], fonts: &[FontData]) -> Option<DecodedImage
         color_space: "DeviceRGB",
         is_jpeg: false,
     })
+}
+
+/// Font family names requested by a WMF or EMF metafile's own records.
+///
+/// The families named inside a metafile can differ from the page's native
+/// text (a bold Chinese heading slide embedding a metafile whose body text is
+/// another family). Callers inject these families so the player can resolve
+/// each face instead of reusing whichever faces the page happened to load.
+pub fn metafile_font_families(data: &[u8]) -> Vec<String> {
+    let mut families = Vec::new();
+    if data.len() >= 88 && data.get(40..44) == Some(b" EMF") {
+        collect_emf_families(data, &mut families);
+    } else if data.starts_with(b"\xd7\xcd\xc6\x9a") || is_standard_wmf_header(data) {
+        collect_wmf_families(data, &mut families);
+    }
+    families
+}
+
+fn is_standard_wmf_header(data: &[u8]) -> bool {
+    matches!(u16_at(data, 0), Some(1 | 2))
+        && u16_at(data, 2).is_some_and(|words| words >= 3)
+        && u16_at(data, 4) == Some(0x0300)
+}
+
+fn push_metafile_family(families: &mut Vec<String>, name: &str) {
+    let name = name.trim_matches('\0').trim();
+    if !name.is_empty()
+        && !families
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        families.push(name.to_string());
+    }
+}
+
+fn collect_emf_families(data: &[u8], families: &mut Vec<String>) {
+    const EMR_EOF: u32 = 14;
+    const EMR_EXTCREATEFONTINDIRECTW: u32 = 82;
+    let Some(mut offset) = u32_at(data, 4).and_then(|value| usize::try_from(value).ok()) else {
+        return;
+    };
+    while offset + 8 <= data.len() {
+        let (Some(kind), Some(size)) = (u32_at(data, offset), u32_at(data, offset + 4)) else {
+            break;
+        };
+        let Ok(size) = usize::try_from(size) else {
+            break;
+        };
+        if size < 8
+            || size % 4 != 0
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > data.len())
+        {
+            break;
+        }
+        if kind == EMR_EOF {
+            break;
+        }
+        if kind == EMR_EXTCREATEFONTINDIRECTW && size >= 104 {
+            let raw = &data[offset + 40..offset + 104];
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            if !units.is_empty() {
+                push_metafile_family(families, &String::from_utf16_lossy(&units));
+            }
+        }
+        offset += size;
+    }
+}
+
+fn collect_wmf_families(data: &[u8], families: &mut Vec<String>) {
+    let standard = usize::from(data.starts_with(b"\xd7\xcd\xc6\x9a")) * 22;
+    let Some(header_words) = u16_at(data, standard + 2) else {
+        return;
+    };
+    if header_words < 3 {
+        return;
+    }
+    let Some(mut offset) = standard.checked_add(usize::from(header_words) * 2) else {
+        return;
+    };
+    while offset + 6 <= data.len() {
+        let Some((size, kind, end)) = record_at(data, offset) else {
+            break;
+        };
+        if size < 6 || end > data.len() {
+            break;
+        }
+        if kind == META_EOF {
+            break;
+        }
+        if kind == META_CREATEFONTINDIRECT {
+            let params = &data[offset + 6..end];
+            if params.len() > 18 {
+                let raw = &params[18..];
+                let length = raw
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(raw.len())
+                    .min(32);
+                if let Some(name) =
+                    encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(
+                        &raw[..length],
+                    )
+                {
+                    push_metafile_family(families, &name);
+                }
+            }
+        }
+        offset = end;
+    }
 }
 
 #[cfg(test)]
@@ -989,6 +1189,44 @@ mod tests {
         let bold_ink = ink(&bold);
         assert!(regular_ink > 1000, "{regular_ink}");
         assert!(bold_ink > regular_ink, "{bold_ink} > {regular_ink}");
+    }
+
+    fn emf_font_record(face: &str) -> Vec<u8> {
+        let mut record = vec![0u8; 104];
+        record[0..4].copy_from_slice(&82u32.to_le_bytes());
+        record[4..8].copy_from_slice(&104u32.to_le_bytes());
+        for (index, unit) in face.encode_utf16().take(31).enumerate() {
+            record[40 + index * 2..42 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn metafile_families_read_wmf_and_emf_records() {
+        let wmf = setup(&[
+            font_record(-48, 400, "宋体"),
+            font_record(-32, 700, "Microsoft YaHei"),
+            font_record(-32, 400, "宋体"),
+        ]);
+        assert_eq!(
+            metafile_font_families(&wmf),
+            vec!["宋体".to_string(), "Microsoft YaHei".to_string()]
+        );
+
+        let mut emf = vec![0u8; 88];
+        emf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        emf[4..8].copy_from_slice(&88u32.to_le_bytes());
+        emf[40..44].copy_from_slice(b" EMF");
+        emf.extend_from_slice(&emf_font_record("Calibri"));
+        emf.extend_from_slice(&emf_font_record("宋体"));
+        emf.extend_from_slice(&[
+            14u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 16, 0, 20, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        assert_eq!(
+            metafile_font_families(&emf),
+            vec!["Calibri".to_string(), "宋体".to_string()]
+        );
+        assert!(metafile_font_families(b"not a metafile").is_empty());
     }
 
     #[test]

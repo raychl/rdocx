@@ -39,7 +39,7 @@ pub fn classify_image_draw(data: &[u8], content_type: &str) -> ImageDrawClass {
             }
         }
         Some(ImageFormat::Emf) => {
-            if decode_emf(data).is_some() {
+            if decode_emf(data, &[]).is_some() {
                 Drawn
             } else {
                 UnsupportedFormat { kind: "emf" }
@@ -177,7 +177,7 @@ pub(crate) fn decode_selected_image(
         ImageDecodeRoute::Png => decode_png(data),
         ImageDecodeRoute::Jpeg => decode_jpeg(data),
         ImageDecodeRoute::Tiff => decode_tiff(data),
-        ImageDecodeRoute::Emf => decode_emf(data),
+        ImageDecodeRoute::Emf => decode_emf(data, fonts),
         ImageDecodeRoute::Wmf => crate::wmf::decode_wmf(data, fonts),
         ImageDecodeRoute::Other => decode_png_or_other(data),
     }
@@ -872,7 +872,7 @@ impl EmfPen {
         }
     }
 }
-fn decode_emf(data: &[u8]) -> Option<DecodedImage> {
+fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedImage> {
     let info = probe(data)?;
     if info.format != ImageFormat::Emf {
         return None;
@@ -934,6 +934,7 @@ fn decode_emf(data: &[u8]) -> Option<DecodedImage> {
         origin,
         scale: f64::from(scale),
         dpi,
+        faces: crate::wmf::build_face_entries(fonts),
         drew: false,
     };
     let mut offset = usize::try_from(emf_u32(data, 4)?).ok()?;
@@ -1003,12 +1004,14 @@ fn emf_colour(value: u32) -> tiny_skia::Color {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum EmfObject {
     /// A pen colour and logical width, or the null pen.
     Pen(Option<EmfPen>),
     /// A solid brush colour, or the null brush.
     Brush(Option<tiny_skia::Color>),
+    /// A logical font for text records.
+    Font(crate::wmf::Font),
     Other,
 }
 
@@ -1025,6 +1028,9 @@ struct EmfState {
     map_mode: u32,
     pen: Option<EmfPen>,
     brush: Option<tiny_skia::Color>,
+    font: Option<crate::wmf::Font>,
+    text_colour: tiny_skia::Color,
+    text_align: u32,
     fill_rule: tiny_skia::FillRule,
     current: (f64, f64),
     clip: Option<tiny_skia::Mask>,
@@ -1041,6 +1047,9 @@ impl Default for EmfState {
             map_mode: 1,
             pen: Some(EmfPen::cosmetic(tiny_skia::Color::BLACK)),
             brush: Some(tiny_skia::Color::WHITE),
+            font: None,
+            text_colour: tiny_skia::Color::BLACK,
+            text_align: 0,
             fill_rule: tiny_skia::FillRule::EvenOdd,
             current: (0.0, 0.0),
             clip: None,
@@ -1048,7 +1057,7 @@ impl Default for EmfState {
     }
 }
 
-struct EmfPlayer {
+struct EmfPlayer<'a> {
     state: EmfState,
     saved: Vec<EmfState>,
     objects: std::collections::HashMap<u32, EmfObject>,
@@ -1060,10 +1069,11 @@ struct EmfPlayer {
     origin: (f64, f64),
     scale: f64,
     dpi: (f64, f64),
+    faces: Vec<crate::wmf::FaceEntry<'a>>,
     drew: bool,
 }
 
-impl EmfPlayer {
+impl EmfPlayer<'_> {
     /// Logical coordinates to raster pixels: world transform, then the
     /// window-to-viewport mapping, then the frame.
     fn map(&self, (x, y): (f64, f64)) -> (f32, f32) {
@@ -1109,6 +1119,84 @@ impl EmfPlayer {
         let y = self.map((0.0, 1.0));
         let distance = |a: (f32, f32), b: (f32, f32)| f64::from((a.0 - b.0).hypot(a.1 - b.1));
         (distance(zero, x) + distance(zero, y)) / 2.0
+    }
+
+    /// Paint one EMR_EXTTEXTOUTA/W record with the selected logical font.
+    fn text(&mut self, record: &[u8], wide: bool, pixmap: &mut tiny_skia::Pixmap) -> Option<()> {
+        let (x, y) = (
+            f64::from(emf_i32(record, 36)?),
+            f64::from(emf_i32(record, 40)?),
+        );
+        let count = usize::try_from(emf_u32(record, 44)?).ok()?;
+        let off_string = usize::try_from(emf_u32(record, 48)?).ok()?;
+        let options = emf_u32(record, 52)?;
+        let off_dx = usize::try_from(emf_u32(record, 72)?).ok()?;
+        let chars: Vec<char> = if wide {
+            let length = count.checked_mul(2)?;
+            let bytes = record.get(off_string..off_string.checked_add(length)?)?;
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units).chars().collect()
+        } else {
+            let bytes = record.get(off_string..off_string.checked_add(count)?)?;
+            encoding_rs::GBK
+                .decode_without_bom_handling_and_without_replacement(bytes)
+                .map(|text| text.chars().collect())
+                .unwrap_or_else(|| bytes.iter().map(|byte| char::from(*byte)).collect())
+        };
+        if chars.is_empty() {
+            return Some(());
+        }
+        let font = self.state.font.clone()?;
+        let (px, py) = self.map((x, y));
+        let unit = self.length_scale();
+        let size = (font.height.abs() * unit).max(1.0) as f32;
+        let dx: Option<Vec<f32>> = if off_dx != 0 && options & 0x0000_2000 == 0 {
+            (0..chars.len())
+                .map(|index: usize| {
+                    let at = off_dx.checked_add(index.checked_mul(4)?)?;
+                    emf_i32(record, at).map(|value| (f64::from(value) * unit) as f32)
+                })
+                .collect()
+        } else {
+            None
+        };
+        let advances = dx.unwrap_or_else(|| {
+            crate::wmf::glyph_advances(&self.faces, &font, &chars, size).unwrap_or_default()
+        });
+        if advances.len() != chars.len() {
+            return Some(());
+        }
+        let total: f32 = advances.iter().sum();
+        let start_x = px
+            - match self.state.text_align & 0x0006 {
+                0x0006 => total / 2.0,
+                0x0002 => total,
+                _ => 0.0,
+            };
+        let baseline = if self.state.text_align & 0x0018 == 0x0018 {
+            py
+        } else {
+            py + size
+        };
+        let clip = self.state.clip.clone();
+        if crate::wmf::draw_metafile_text(
+            pixmap,
+            &self.faces,
+            &font,
+            &chars,
+            &advances,
+            size,
+            self.state.text_colour,
+            start_x,
+            baseline,
+            clip.as_ref(),
+        ) {
+            self.drew = true;
+        }
+        Some(())
     }
 
     fn play(&mut self, kind: u32, record: &[u8], pixmap: &mut tiny_skia::Pixmap) {
@@ -1234,14 +1322,17 @@ impl EmfPlayer {
                 let object = if handle & 0x8000_0000 != 0 {
                     emf_stock_object(handle & 0x7fff_ffff)
                 } else {
-                    *self.objects.get(&handle)?
+                    self.objects.get(&handle)?.clone()
                 };
                 match object {
                     EmfObject::Pen(pen) => self.state.pen = pen,
                     EmfObject::Brush(brush) => self.state.brush = brush,
+                    EmfObject::Font(font) => self.state.font = Some(font),
                     EmfObject::Other => {}
                 }
             }
+            22 => self.state.text_align = emf_u32(record, 8)?,
+            24 => self.state.text_colour = emf_colour(emf_u32(record, 8)?),
             38 | 95 => {
                 let extended = kind == 95;
                 let offset = if extended { 28 } else { 12 };
@@ -1277,8 +1368,31 @@ impl EmfPlayer {
             40 => {
                 self.objects.remove(&emf_u32(record, 8)?);
             }
+            82 => {
+                let handle = emf_u32(record, 8)?;
+                let height = f64::from(emf_i32(record, 12)?);
+                let weight = emf_i32(record, 28)
+                    .map(|value| value.clamp(0, 1000) as u16)
+                    .unwrap_or(400);
+                let raw = record.get(40..104)?;
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .take_while(|unit| *unit != 0)
+                    .collect();
+                self.objects.insert(
+                    handle,
+                    EmfObject::Font(crate::wmf::Font {
+                        height,
+                        bold: weight >= 600,
+                        weight,
+                        face_probe: String::from_utf16_lossy(&units),
+                    }),
+                );
+            }
+            83 | 84 => self.text(record, kind == 84, pixmap)?,
             // Any other object creation still takes its handle slot.
-            82 | 93 | 94 => {
+            93 | 94 => {
                 self.objects.insert(emf_u32(record, 8)?, EmfObject::Other);
             }
             27 => {
@@ -2625,7 +2739,81 @@ pub(crate) mod tests {
         emf[48..52].copy_from_slice(&size.to_le_bytes());
         emf
     }
-    fn fx281_player() -> super::EmfPlayer {
+    fn fx281_font_record(handle: u32, height: i32, weight: i32, face: &str) -> Vec<u8> {
+        let mut record = vec![0u8; 104];
+        record[0..4].copy_from_slice(&82u32.to_le_bytes());
+        record[4..8].copy_from_slice(&104u32.to_le_bytes());
+        record[8..12].copy_from_slice(&handle.to_le_bytes());
+        record[12..16].copy_from_slice(&height.to_le_bytes());
+        record[28..32].copy_from_slice(&weight.to_le_bytes());
+        for (index, unit) in face.encode_utf16().take(31).enumerate() {
+            record[40 + index * 2..42 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        record
+    }
+    fn fx281_text_record(x: i32, y: i32, text: &str) -> Vec<u8> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let off_string = 76usize;
+        let off_dx = off_string + units.len() * 2;
+        let size = off_dx + units.len() * 4;
+        let mut record = vec![0u8; size];
+        for (offset, value) in [
+            (0, 84),
+            (4, size as u32),
+            (24, 1),
+            (28, 1.0f32.to_bits()),
+            (32, 1.0f32.to_bits()),
+            (36, x as u32),
+            (40, y as u32),
+            (44, units.len() as u32),
+            (48, off_string as u32),
+            (52, 0),
+            (72, off_dx as u32),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, unit) in units.iter().enumerate() {
+            record[off_string + index * 2..off_string + index * 2 + 2]
+                .copy_from_slice(&unit.to_le_bytes());
+        }
+        record
+    }
+    #[test]
+    fn fx281_emf_text_records_draw_with_caller_fonts() {
+        let carlito = include_bytes!("../../oxml-layout/fonts/Carlito-Regular.ttf");
+        let fonts = [oxml_layout::FontData {
+            id: oxml_layout::FontId(0),
+            family: "Carlito".to_owned(),
+            data: std::sync::Arc::from(carlito.as_slice()),
+            face_index: 0,
+            bold: false,
+            italic: false,
+            variations: Vec::new(),
+            synthetic_bold: false,
+            synthetic_bold_stroke_em: 1.0 / 24.0,
+            synthetic_italic: false,
+        }];
+        let emf = fx281_records(vec![
+            fx281_font_record(1, -12, 400, "Carlito"),
+            fx281_record(&[37, 12, 1]),
+            fx281_record(&[24, 12, 0x0000_00ff]),
+            fx281_record(&[22, 12, 0]),
+            fx281_text_record(2, 1, "AB"),
+        ]);
+        let decoded = decode_emf(&emf, &fonts).expect("text draws with a caller face");
+        assert_eq!((decoded.width, decoded.height), (160, 160));
+        let red = decoded
+            .data
+            .chunks_exact(3)
+            .filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80)
+            .count();
+        assert!(red > 100, "red glyph pixels={red}");
+        assert!(
+            decode_emf(&emf, &[]).is_none(),
+            "text needs a caller face to resolve"
+        );
+    }
+    fn fx281_player() -> super::EmfPlayer<'static> {
         super::EmfPlayer {
             state: super::EmfState::default(),
             saved: Vec::new(),
@@ -2635,6 +2823,7 @@ pub(crate) mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             dpi: (100.0, 200.0),
+            faces: Vec::new(),
             drew: false,
         }
     }

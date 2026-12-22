@@ -4968,6 +4968,27 @@ impl Presentation {
         Ok(report)
     }
 
+    /// Font families named by embedded EMF/WMF metafile records in the package.
+    ///
+    /// These can differ from the families the slide's native text requests
+    /// (fallback metafiles keep their original Office families), so callers
+    /// resolve them alongside the native families when building a font plan.
+    #[cfg(feature = "render")]
+    pub fn metafile_font_families(&self) -> Vec<String> {
+        let mut families: Vec<String> = Vec::new();
+        for data in self.package.parts.values() {
+            for family in oxml_pdf::metafile_font_families(data.as_slice()) {
+                if !families
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&family))
+                {
+                    families.push(family);
+                }
+            }
+        }
+        families
+    }
+
     /// Resolves and lays out the current presentation with deterministic fonts.
     #[cfg(feature = "render")]
     pub fn render_deterministic(&self) -> Result<(RenderInput, LayoutResult)> {

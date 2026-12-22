@@ -4462,18 +4462,39 @@ impl FontManager {
             .collect()
     }
 
-    /// Regular and bold faces of every family already used by the layout.
+    /// Regular and bold faces for metafile text.
     ///
     /// Metafile text records request a family and weight independently of the
     /// page's native runs: a bold-only slide can embed a WMF or EMF whose body
-    /// text is regular. Supplying both faces lets that text resolve to the
-    /// requested weight instead of reusing whichever face the page happened to
-    /// load. Pages without such faces pay nothing extra.
+    /// text is a regular face of its own family. Supplying both faces for
+    /// every loaded family plus the caller-injected metafile families lets
+    /// those records resolve to the requested face instead of reusing
+    /// whichever face the page happened to load.
     pub fn metafile_font_data(&mut self) -> Vec<crate::output::FontData> {
         let mut families: Vec<String> = Vec::new();
         for font in &self.fonts {
-            if !families.iter().any(|name| *name == font.family) {
+            if !families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&font.family))
+            {
                 families.push(font.family.clone());
+            }
+        }
+        // Caller-injected labels (alias keys and registered family names)
+        // may name metafile families that page text never shaped.
+        let mut caller_names: Vec<String> = self
+            .caller_aliases
+            .keys()
+            .chain(self.caller_families.keys())
+            .cloned()
+            .collect();
+        caller_names.sort();
+        for name in caller_names {
+            if !families
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                families.push(name);
             }
         }
         let mut known: Vec<FontId> = self.fonts.iter().map(|font| font.id).collect();
