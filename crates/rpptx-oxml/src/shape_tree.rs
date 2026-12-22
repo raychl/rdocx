@@ -2544,6 +2544,16 @@ impl CT_GroupShape {
         self.group_properties.effects.as_ref()
     }
 
+    /// Returns the raw XML of the group's direct fill child of `p:grpSpPr`.
+    ///
+    /// Child shapes carrying `a:grpFill` inherit this fill.
+    pub fn group_fill_xml(&self) -> Option<&[u8]> {
+        self.group_properties
+            .raw_children
+            .iter()
+            .find(|raw| raw_is_group_fill(raw))
+    }
+
     /// Replaces or removes the direct `a:effectLst` of `p:grpSpPr`.
     ///
     /// An `a:effectDag` excludes an effect list, so a group that carries one
@@ -3358,6 +3368,18 @@ fn required<T>(value: Option<T>, name: &str) -> Result<T> {
 
 fn local_name(name: &[u8]) -> &[u8] {
     name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+}
+
+/// Reports whether a captured `p:grpSpPr` child is a DrawingML fill element.
+fn raw_is_group_fill(raw: &[u8]) -> bool {
+    let mut reader = Reader::from_reader(raw);
+    match reader.read_event() {
+        Ok(Event::Start(start)) | Ok(Event::Empty(start)) => matches!(
+            local_name(start.name().as_ref()),
+            b"noFill" | b"solidFill" | b"gradFill" | b"pattFill" | b"blipFill"
+        ),
+        _ => false,
+    }
 }
 
 fn unexpected(element: &BytesStart<'_>) -> OxmlError {

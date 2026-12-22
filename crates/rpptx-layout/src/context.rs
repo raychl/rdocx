@@ -98,6 +98,8 @@ pub enum FlattenedItem<'a> {
         group_transform: Transform,
         /// Stable diagnostic flags accumulated from parent groups.
         group_issues: u8,
+        /// Raw fill XML of the nearest enclosing group that defines one.
+        group_fill: Option<&'a [u8]>,
     },
 }
 
@@ -106,11 +108,12 @@ const GROUP_ZERO_Y: u8 = 2;
 const GROUP_SHEAR: u8 = 4;
 
 #[derive(Clone, Copy)]
-struct ShapePlacement {
+struct ShapePlacement<'a> {
     source: FlattenedSource,
     direct_leaf: bool,
     group_scale: (f64, f64),
     group_transform: Transform,
+    group_fill: Option<&'a [u8]>,
 }
 
 impl FlattenedItem<'_> {
@@ -316,7 +319,15 @@ impl<'a> ResolveCtx<'a> {
             FlattenedSource::Background => return Vec::new(),
         };
         let mut output = Vec::new();
-        collect_owned_items(children, source, Transform::IDENTITY, 0, &[], &mut output);
+        collect_owned_items(
+            children,
+            source,
+            Transform::IDENTITY,
+            0,
+            None,
+            &[],
+            &mut output,
+        );
         output
     }
 
@@ -425,6 +436,7 @@ impl<'a> ResolveCtx<'a> {
             group_scale,
             group_transform,
             group_issues,
+            group_fill,
         } = item
         else {
             return Err(ResolveError::ConcreteValue {
@@ -447,6 +459,7 @@ impl<'a> ResolveCtx<'a> {
                 direct_leaf: false,
                 group_scale,
                 group_transform,
+                group_fill,
             },
             child,
             None,
@@ -615,6 +628,7 @@ impl<'a> ResolveCtx<'a> {
                     group_scale,
                     group_transform,
                     group_issues,
+                    group_fill,
                 } => {
                     push_group_diagnostics(group_issues, &mut slide.diagnostics);
                     let mut shape_text_directions = Vec::new();
@@ -642,6 +656,7 @@ impl<'a> ResolveCtx<'a> {
                                 direct_leaf,
                                 group_scale,
                                 group_transform,
+                                group_fill,
                             },
                             child,
                             media,
@@ -674,6 +689,7 @@ impl<'a> ResolveCtx<'a> {
                                     direct_leaf,
                                     group_scale,
                                     group_transform,
+                                    group_fill,
                                 },
                                 child,
                                 &error,
@@ -1421,6 +1437,7 @@ impl<'a> ResolveCtx<'a> {
             direct_leaf,
             group_scale,
             group_transform,
+            group_fill,
         } = placement;
         let transform = self.effective_xfrm(shape);
         let Some((unscaled_bounds, rotation_deg, flip_h, flip_v)) =
@@ -1430,7 +1447,16 @@ impl<'a> ResolveCtx<'a> {
         };
         let mut bounds = scaled_group_bounds(unscaled_bounds, group_scale);
         let mut group_transform = group_transform;
-        let effective = self.effective_shape_style(shape)?;
+        let mut effective = self.effective_shape_style(shape)?;
+        if shape.shape_properties.has_group_fill() {
+            effective.fill = group_fill
+                .map(Fill::from_xml)
+                .transpose()
+                .map_err(|error| ResolveError::ConcreteValue {
+                    kind: "group fill",
+                    detail: error.to_string(),
+                })?;
+        }
         let (fill, image_fill, fill_unsupported, fill_diagnostic) = match effective.fill.as_ref() {
             Some(Fill::Blip(fill))
                 if matches!(shape.shape_properties.fill, Some(Fill::Blip(_))) =>
@@ -4252,6 +4278,7 @@ fn collect_owned_items<'a>(
     source: FlattenedSource,
     parent: Transform,
     issues: u8,
+    group_fill: Option<&'a [u8]>,
     path: &[usize],
     output: &mut Vec<(Vec<usize>, FlattenedItem<'a>)>,
 ) {
@@ -4262,23 +4289,30 @@ fn collect_owned_items<'a>(
         .map(|(ordinal, c)| {
             let mut own_path = path.to_vec();
             own_path.push(ordinal);
-            (c, parent, issues, own_path)
+            (c, parent, issues, group_fill, own_path)
         })
         .collect::<Vec<_>>();
-    while let Some((child, parent, issues, path)) = pending.pop() {
+    while let Some((child, parent, issues, group_fill, path)) = pending.pop() {
         if let ShapeTreeChild::GroupShape(group) = child {
             let (transform, own_issues) = group
                 .group_transform()
                 .and_then(group_affine)
                 .unwrap_or((Transform::IDENTITY, GROUP_ZERO_X | GROUP_ZERO_Y));
+            let child_fill = group.group_fill_xml().or(group_fill);
             pending.extend(group.children.iter().enumerate().rev().map(|(ordinal, c)| {
                 let mut own_path = path.clone();
                 own_path.push(ordinal);
-                (c, transform.then(parent), issues | own_issues, own_path)
+                (
+                    c,
+                    transform.then(parent),
+                    issues | own_issues,
+                    child_fill,
+                    own_path,
+                )
             }));
         } else {
             let mut leaf = Vec::new();
-            push_flattened_shape(&mut leaf, source, child, parent, issues);
+            push_flattened_shape(&mut leaf, source, child, parent, issues, group_fill);
             output.push((path, leaf.remove(0)));
         }
     }
@@ -4295,6 +4329,7 @@ fn emit_tree<'a>(
         rules,
         Transform::IDENTITY,
         0,
+        None,
         &mut emitted_latent,
         output,
     );
@@ -4305,15 +4340,16 @@ fn emit_tree_inner<'a>(
     rules: PassRules,
     parent_transform: Transform,
     parent_issues: u8,
+    parent_fill: Option<&'a [u8]>,
     emitted_latent: &mut Vec<PlaceholderKey>,
     output: &mut Vec<FlattenedItem<'a>>,
 ) {
     let mut pending = children
         .iter()
         .rev()
-        .map(|c| (c, parent_transform, parent_issues))
+        .map(|c| (c, parent_transform, parent_issues, parent_fill))
         .collect::<Vec<_>>();
-    while let Some((child, parent, inherited_issues)) = pending.pop() {
+    while let Some((child, parent, inherited_issues, group_fill)) = pending.pop() {
         if child.hidden() {
             continue;
         }
@@ -4323,17 +4359,24 @@ fn emit_tree_inner<'a>(
                     .group_transform()
                     .and_then(group_affine)
                     .unwrap_or((Transform::IDENTITY, 0));
-                pending.extend(
-                    group
-                        .children
-                        .iter()
-                        .rev()
-                        .map(|c| (c, transform.then(parent), inherited_issues | issues)),
-                );
+                let child_fill = group.group_fill_xml().or(group_fill);
+                pending.extend(group.children.iter().rev().map(|c| {
+                    (
+                        c,
+                        transform.then(parent),
+                        inherited_issues | issues,
+                        child_fill,
+                    )
+                }));
             }
             ShapeTreeChild::AlternateContent(alternate) if alternate.chart_choice().is_none() => {
                 if let Some(fallback) = alternate.selected_fallback() {
-                    pending.extend(fallback.iter().rev().map(|c| (c, parent, inherited_issues)));
+                    pending.extend(
+                        fallback
+                            .iter()
+                            .rev()
+                            .map(|c| (c, parent, inherited_issues, group_fill)),
+                    );
                 }
             }
             _ => emit_leaf(
@@ -4341,6 +4384,7 @@ fn emit_tree_inner<'a>(
                 rules,
                 parent,
                 inherited_issues,
+                group_fill,
                 emitted_latent,
                 output,
             ),
@@ -4353,6 +4397,7 @@ fn emit_leaf<'a>(
     rules: PassRules,
     group_transform: Transform,
     group_issues: u8,
+    group_fill: Option<&'a [u8]>,
     emitted_latent: &mut Vec<PlaceholderKey>,
     output: &mut Vec<FlattenedItem<'a>>,
 ) {
@@ -4371,13 +4416,27 @@ fn emit_leaf<'a>(
                 push_unmatched(emitted_latent, placeholder.key());
             }
         }
-        push_flattened_shape(output, rules.source, child, group_transform, group_issues);
+        push_flattened_shape(
+            output,
+            rules.source,
+            child,
+            group_transform,
+            group_issues,
+            group_fill,
+        );
         return;
     }
 
     let Some(placeholder) = placeholder else {
         if rules.emit_non_placeholders {
-            push_flattened_shape(output, rules.source, child, group_transform, group_issues);
+            push_flattened_shape(
+                output,
+                rules.source,
+                child,
+                group_transform,
+                group_issues,
+                group_fill,
+            );
         }
         return;
     };
@@ -4393,6 +4452,7 @@ fn push_flattened_shape<'a>(
     child: &'a ShapeTreeChild,
     group_transform: Transform,
     group_issues: u8,
+    group_fill: Option<&'a [u8]>,
 ) {
     let (group_scale, group_transform, group_issues) =
         split_group_transform(group_transform, group_issues);
@@ -4402,6 +4462,7 @@ fn push_flattened_shape<'a>(
         group_scale,
         group_transform,
         group_issues,
+        group_fill,
     });
 }
 
@@ -7840,6 +7901,30 @@ mod tests {
     }
 
     #[test]
+    fn grp_fill_shapes_inherit_the_enclosing_group_fill() {
+        let leaf = shape_with_details(
+            None,
+            None,
+            r#"<a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:grpFill/>"#,
+            None,
+        );
+        let group = format!(
+            r#"<p:grpSp><p:nvGrpSpPr/><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="127000" cy="127000"/><a:chOff x="0" y="0"/><a:chExt cx="127000" cy="127000"/></a:xfrm><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:srgbClr val="0E1A40"/></a:gs><a:gs pos="100000"><a:srgbClr val="2F5EB0"/></a:gs></a:gsLst><a:lin ang="8280000" scaled="0"/></a:gradFill></p:grpSpPr>{leaf}</p:grpSp>"#
+        );
+        let fixture = Fixture::new(&group, "", "");
+
+        let resolved = fixture.context().resolve_slide((720.0, 540.0)).unwrap();
+        let shape = &resolved.shapes[0];
+        let Some(Paint::Linear { stops, .. }) = &shape.fill else {
+            panic!("grpFill shape must inherit the group gradient, got {:?}", shape.fill);
+        };
+        assert_eq!(stops.len(), 259);
+        assert_eq!(stops[0].color, Color::from_hex("0E1A40"));
+        assert_eq!(stops.last().unwrap().color, Color::from_hex("2F5EB0"));
+        assert!(resolved.diagnostics.is_empty());
+    }
+
+    #[test]
     fn grouped_text_with_a_visible_stroke_keeps_path_scale_and_stroke_width_invariant() {
         let leaf = shape_with_details(
             None,
@@ -9987,6 +10072,7 @@ mod tests {
                     a: f64::INFINITY,
                     ..Transform::IDENTITY
                 },
+                group_fill: None,
             },
             &fixture.slide.common_slide_data.shape_tree.children[0],
             &error,

@@ -589,6 +589,14 @@ impl CT_ShapeProperties {
                 .any(|xml| raw_is_effect_dag(xml) && raw_contains_placeholder_color(xml))
         })
     }
+
+    /// Reports whether the direct properties carry an `a:grpFill`, which
+    /// inherits the fill of the enclosing group shape.
+    pub fn has_group_fill(&self) -> bool {
+        self.raw_children
+            .iter()
+            .any(|xml| raw_is_group_fill(xml, &self.source_namespaces))
+    }
 }
 
 fn is_fill(name: &[u8]) -> bool {
@@ -596,6 +604,17 @@ fn is_fill(name: &[u8]) -> bool {
         name,
         b"noFill" | b"solidFill" | b"gradFill" | b"pattFill" | b"blipFill"
     )
+}
+
+fn raw_is_group_fill(raw: &[u8], namespaces: &[(String, String)]) -> bool {
+    let mut reader = Reader::from_reader(raw);
+    match reader.read_event() {
+        Ok(Event::Start(start)) | Ok(Event::Empty(start)) => {
+            property_is_drawing(&start, namespaces).unwrap_or(false)
+                && local_name(start.name().as_ref()) == b"grpFill"
+        }
+        _ => false,
+    }
 }
 
 fn modelled_boundary(name: &[u8]) -> usize {
