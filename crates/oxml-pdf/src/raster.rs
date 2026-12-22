@@ -1661,6 +1661,120 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder {
     }
 }
 
+/// Snaps an axis-aligned image destination to whole device pixels, the way
+/// the reference PDF rasterizer expands image rectangles to integer bounds.
+/// The snapped rectangle is not clipped to the page: resampling must keep the
+/// image scale before the canvas clips the painted pixels.
+fn snapped_image_rect(
+    rect: &oxml_layout::Rect,
+    transform: Transform,
+) -> Option<(i32, i32, u32, u32)> {
+    if transform.kx != 0.0 || transform.ky != 0.0 || transform.sx <= 0.0 || transform.sy <= 0.0 {
+        return None;
+    }
+    let x0 = transform.sx * rect.x as f32 + transform.tx;
+    let y0 = transform.sy * rect.y as f32 + transform.ty;
+    let x1 = transform.sx * (rect.x + rect.width) as f32 + transform.tx;
+    let y1 = transform.sy * (rect.y + rect.height) as f32 + transform.ty;
+    if ![x0, y0, x1, y1].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let left = x0.floor();
+    let top = y0.floor();
+    let right = x1.ceil();
+    let bottom = y1.ceil();
+    let width = right - left;
+    let height = bottom - top;
+    if width < 1.0 || height < 1.0 || width > 65_535.0 || height > 65_535.0 {
+        return None;
+    }
+    Some((left as i32, top as i32, width as u32, height as u32))
+}
+
+/// Triangle filter weights for one axis of a separable image resample. The
+/// support is one destination pixel on each side, so upscaling is bilinear
+/// and downscaling widens the tent over the covered source pixels.
+fn tent_weights(src: usize, dst: usize) -> Vec<Vec<(u32, f32)>> {
+    let scale = src as f32 / dst as f32;
+    let radius = scale.max(1.0);
+    let mut out = Vec::with_capacity(dst);
+    for index in 0..dst {
+        let center = (index as f32 + 0.5) * scale;
+        let low = (center - radius - 0.5).floor() as isize + 1;
+        let high = (center + radius - 0.5).ceil() as isize - 1;
+        let mut taps = Vec::new();
+        let mut sum = 0.0f32;
+        for k in low..=high {
+            if k < 0 || k >= src as isize {
+                continue;
+            }
+            let distance = ((k as f32 + 0.5) - center).abs() / radius;
+            if distance >= 1.0 {
+                continue;
+            }
+            let weight = 1.0 - distance;
+            taps.push((k as u32, weight));
+            sum += weight;
+        }
+        if taps.is_empty() {
+            let nearest = ((center - 0.5).round() as isize).clamp(0, src as isize - 1) as u32;
+            taps.push((nearest, 1.0));
+        } else {
+            for (_, weight) in taps.iter_mut() {
+                *weight /= sum;
+            }
+        }
+        out.push(taps);
+    }
+    out
+}
+
+/// Resamples a premultiplied RGBA pixmap with a separable tent filter.
+fn scale_pixmap_tent(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let source = src.data();
+    let x_weights = tent_weights(sw, dw);
+    let y_weights = tent_weights(sh, dh);
+    let mut horizontal = vec![0.0f32; dw * sh * 4];
+    for (x, taps) in x_weights.iter().enumerate() {
+        for y in 0..sh {
+            let mut acc = [0.0f32; 4];
+            for &(sx, weight) in taps {
+                let base = (y * sw + sx as usize) * 4;
+                for channel in 0..4 {
+                    acc[channel] += f32::from(source[base + channel]) * weight;
+                }
+            }
+            let out = (y * dw + x) * 4;
+            horizontal[out..out + 4].copy_from_slice(&acc);
+        }
+    }
+    let mut pixmap = Pixmap::new(dst_w, dst_h)?;
+    let target = pixmap.data_mut();
+    for (y, taps) in y_weights.iter().enumerate() {
+        for x in 0..dw {
+            let mut acc = [0.0f32; 4];
+            for &(sy, weight) in taps {
+                let base = (sy as usize * dw + x) * 4;
+                for channel in 0..4 {
+                    acc[channel] += horizontal[base + channel] * weight;
+                }
+            }
+            let alpha = acc[3].clamp(0.0, 255.0).round() as u8;
+            let out = (y * dw + x) * 4;
+            for channel in 0..3 {
+                target[out + channel] =
+                    (acc[channel].clamp(0.0, 255.0).round() as u8).min(alpha);
+            }
+            target[out + 3] = alpha;
+        }
+    }
+    Some(pixmap)
+}
+
 /// Render an image onto the pixmap.
 fn render_image<'a>(
     pixmap: &mut Pixmap,
@@ -1675,6 +1789,43 @@ fn render_image<'a>(
         return;
     };
     let (width, height) = (img_pixmap.width(), img_pixmap.height());
+    let nominal_width = rect.width as f32 * transform.sx;
+    let nominal_height = rect.height as f32 * transform.sy;
+    let near_native = (nominal_width - width as f32).abs() <= 1.0
+        && (nominal_height - height as f32).abs() <= 1.0;
+    let snapped = (!near_native)
+        .then(|| snapped_image_rect(rect, transform))
+        .flatten()
+        .filter(|&(_, _, target_w, target_h)| {
+            u64::from(target_w)
+                .checked_mul(u64::from(target_h))
+                .is_some_and(|area| area <= 16 * 1024 * 1024)
+        });
+
+    if let Some((left, top, target_w, target_h)) = snapped {
+        if target_w == width && target_h == height {
+            pixmap.draw_pixmap(
+                left,
+                top,
+                (*img_pixmap).as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                mask,
+            );
+            return;
+        }
+        if let Some(scaled) = scale_pixmap_tent(img_pixmap.as_ref(), target_w, target_h) {
+            pixmap.draw_pixmap(
+                left,
+                top,
+                scaled.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                mask,
+            );
+            return;
+        }
+    }
 
     // Calculate the transform to position and scale the image. Prepared
     // pixels never have a zero dimension.
@@ -3755,9 +3906,9 @@ mod tests {
     // PNG compression can differ when the workspace unifies flate2 backends.
     // Preserve the historical decoded pixels and compare exact PNG bytes for
     // routes sharing the same encoder in each build.
-    const FX301_DIRECT_PIXELS: u64 = 14828079529323674517;
-    const FX301_SEQUENCE_PIXELS: u64 = 7540710330726780733;
-    const FX301_TIFF_BYTES: u64 = 2034456691696215465;
+    const FX301_DIRECT_PIXELS: u64 = 7075817107485286829;
+    const FX301_SEQUENCE_PIXELS: u64 = 8971916133249570091;
+    const FX301_TIFF_BYTES: u64 = 15912186590944188565;
 
     #[test]
     fn fx301_recent_pixels_keep_each_paint_context() {
