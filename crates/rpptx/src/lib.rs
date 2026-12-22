@@ -40999,8 +40999,10 @@ mod write_tests {
             .filter(|f| f.data.as_ref() == original && f.bold)
             .collect::<Vec<_>>();
         assert_eq!(selected.len(), 1);
-        assert!(selected[0].variations.contains(&(*b"wght", 700.0)));
-        assert!(!selected[0].synthetic_bold);
+        // DV-PATCH-030/032: WPS keeps a low-default variable face on its
+        // axis-default (Thin) instance and paints bold as a synthetic stroke.
+        assert!(selected[0].variations.is_empty());
+        assert!(selected[0].synthetic_bold);
         assert!(
             deck.to_pdf_deterministic_with_fonts(&fonts)
                 .unwrap()
