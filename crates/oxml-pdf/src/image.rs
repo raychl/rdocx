@@ -879,39 +879,6 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
     }
     let declared = usize::try_from(emf_u32(data, 48)?).ok()?;
     let data = data.get(..declared)?;
-    let scale = (1024 / info.width_px.max(info.height_px)).clamp(1, 8);
-    let out_w = info.width_px.checked_mul(scale)?;
-    let frame_aspect = {
-        let (frame_left, frame_top) = (emf_i32(data, 24)?, emf_i32(data, 28)?);
-        let (frame_right, frame_bottom) = (emf_i32(data, 32)?, emf_i32(data, 36)?);
-        let (width, height) = (
-            i64::from(frame_right) - i64::from(frame_left),
-            i64::from(frame_bottom) - i64::from(frame_top),
-        );
-        (width > 0 && height > 0).then(|| height as f64 / width as f64)
-    };
-    // The metafile frame can differ slightly in aspect from its device bounds.
-    // GDI+ keeps the bounds' pixel scale uniform inside a frame-shaped canvas,
-    // leaving the remainder transparent; stretching the bare bounds raster to
-    // the frame would shift and stretch every record.
-    let out_h = match frame_aspect {
-        Some(aspect) if (info.width_px as f64 * aspect - info.height_px as f64).abs() > 0.01 => {
-            (f64::from(out_w) * aspect).round().max(1.0) as u32
-        }
-        _ => info.height_px.checked_mul(scale)?,
-    };
-    emf_rgba_bytes(out_w, out_h)?;
-    let bounds = (emf_i32(data, 8)?, emf_i32(data, 12)?);
-    let positive_bounds = i64::from(emf_i32(data, 16)?) - i64::from(bounds.0) + 1 > 0
-        && i64::from(emf_i32(data, 20)?) - i64::from(bounds.1) + 1 > 0;
-    let origin = if positive_bounds {
-        (f64::from(bounds.0), f64::from(bounds.1))
-    } else {
-        (
-            f64::from(emf_i32(data, 24)?) * 96.0 / 2540.0,
-            f64::from(emf_i32(data, 28)?) * 96.0 / 2540.0,
-        )
-    };
     // Invalid reference-device metrics use an explicit96dpi mapping approximation.
     let dpi = |pixels, mm| {
         if pixels > 0 && mm > 0 {
@@ -924,6 +891,53 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
         dpi(emf_i32(data, 72)?, emf_i32(data, 80)?),
         dpi(emf_i32(data, 76)?, emf_i32(data, 84)?),
     );
+    let (frame_left, frame_top) = (emf_i32(data, 24)?, emf_i32(data, 28)?);
+    let (frame_right, frame_bottom) = (emf_i32(data, 32)?, emf_i32(data, 36)?);
+    let frame_width_mm = f64::from(frame_right - frame_left) / 100.0;
+    let frame_height_mm = f64::from(frame_bottom - frame_top) / 100.0;
+    let bounds_scale = (1024 / info.width_px.max(info.height_px)).clamp(1, 8);
+    let bounds_max = f64::from(info.width_px.max(info.height_px));
+    let target = if bounds_max > 1024.0 {
+        2048.0f64.max(bounds_max)
+    } else {
+        f64::from(info.width_px.max(info.height_px) * bounds_scale)
+    };
+    // GDI playback maps `rclFrame` (0.01 mm) onto a frame-aspect canvas:
+    // logical coordinates are reference-device pixels, converted to
+    // millimetres at the reference DPI and scaled uniformly by the frame's
+    // pixels-per-mm. Bounds that exceed the frame clip at the canvas edge
+    // instead of stretching the frame mapping.
+    let (out_w, out_h, origin, scale) = if frame_width_mm > 0.0 && frame_height_mm > 0.0 {
+        let pixels_per_mm = target / frame_width_mm.max(frame_height_mm);
+        let out_w = ((frame_width_mm * pixels_per_mm).round() as u32).max(1);
+        let out_h = ((frame_height_mm * pixels_per_mm).round() as u32).max(1);
+        let origin = (
+            f64::from(frame_left) / 100.0 * dpi.0 / 25.4,
+            f64::from(frame_top) / 100.0 * dpi.1 / 25.4,
+        );
+        let scale = (
+            25.4 * pixels_per_mm / dpi.0,
+            25.4 * pixels_per_mm / dpi.1,
+        );
+        (out_w, out_h, origin, scale)
+    } else {
+        let out_w = info.width_px.checked_mul(bounds_scale)?;
+        let out_h = info.height_px.checked_mul(bounds_scale)?;
+        let bounds = (emf_i32(data, 8)?, emf_i32(data, 12)?);
+        let positive_bounds = i64::from(emf_i32(data, 16)?) - i64::from(bounds.0) + 1 > 0
+            && i64::from(emf_i32(data, 20)?) - i64::from(bounds.1) + 1 > 0;
+        let origin = if positive_bounds {
+            (f64::from(bounds.0), f64::from(bounds.1))
+        } else {
+            (
+                f64::from(frame_left) * 96.0 / 2540.0,
+                f64::from(frame_top) * 96.0 / 2540.0,
+            )
+        };
+        let scale = f64::from(bounds_scale);
+        (out_w, out_h, origin, (scale, scale))
+    };
+    emf_rgba_bytes(out_w, out_h)?;
     let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)?;
     let mut player = EmfPlayer {
         state: EmfState::default(),
@@ -932,7 +946,7 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
         path: None,
         closed_path: None,
         origin,
-        scale: f64::from(scale),
+        scale,
         dpi,
         faces: crate::wmf::build_face_entries(fonts),
         drew: false,
@@ -1067,7 +1081,7 @@ struct EmfPlayer<'a> {
     closed_path: Option<tiny_skia::Path>,
     /// The picture frame's top-left corner in device pixels.
     origin: (f64, f64),
-    scale: f64,
+    scale: (f64, f64),
     dpi: (f64, f64),
     faces: Vec<crate::wmf::FaceEntry<'a>>,
     drew: bool,
@@ -1107,8 +1121,8 @@ impl EmfPlayer<'_> {
             (page.1 - state.window_origin.1) * sy + state.viewport_origin.1,
         );
         (
-            ((device.0 - self.origin.0) * self.scale) as f32,
-            ((device.1 - self.origin.1) * self.scale) as f32,
+            ((device.0 - self.origin.0) * self.scale.0) as f32,
+            ((device.1 - self.origin.1) * self.scale.1) as f32,
         )
     }
 
@@ -1522,13 +1536,13 @@ impl EmfPlayer<'_> {
                 for idx in 0..rect_count {
                     let base = 32 + idx * 16;
                     let left =
-                        ((f64::from(emf_i32(rgn_data, base)?) - self.origin.0) * self.scale) as f32;
+                        ((f64::from(emf_i32(rgn_data, base)?) - self.origin.0) * self.scale.0) as f32;
                     let top = ((f64::from(emf_i32(rgn_data, base + 4)?) - self.origin.1)
-                        * self.scale) as f32;
+                        * self.scale.1) as f32;
                     let right = ((f64::from(emf_i32(rgn_data, base + 8)?) - self.origin.0)
-                        * self.scale) as f32;
+                        * self.scale.0) as f32;
                     let bottom = ((f64::from(emf_i32(rgn_data, base + 12)?) - self.origin.1)
-                        * self.scale) as f32;
+                        * self.scale.1) as f32;
                     if let Some(rect) = tiny_skia::Rect::from_ltrb(
                         left.min(right),
                         top.min(bottom),
@@ -1730,14 +1744,15 @@ impl EmfPlayer<'_> {
             return;
         };
         // A zero width is one device pixel wide, whatever the transform.
+        let scale = (self.scale.0 + self.scale.1) / 2.0;
         let width = if pen.width <= 0.0 {
-            self.scale
+            scale
         } else {
             (pen.width
                 * if pen.geometric {
                     self.length_scale()
                 } else {
-                    self.scale
+                    scale
                 })
             .max(1.0)
         };
@@ -2704,13 +2719,18 @@ pub(crate) mod tests {
         assert_eq!(
             (decoded.width, decoded.height),
             (1000, 600),
-            "bounds stay uniformly scaled; frame letterboxes the extra rows"
+            "frame aspect sizes the canvas and bounds past it clip"
         );
         let center = (250 * 1000 + 500) * 3;
         assert_eq!(&decoded.data[center..center + 3], &[200, 30, 30]);
         let alpha = decoded.alpha.as_ref().unwrap();
         assert_eq!(alpha[0], 0, "clear margin stays transparent");
-        assert_eq!(alpha[550 * 1000 + 500], 0, "letterbox rows stay transparent");
+        let edge = (550 * 1000 + 990) * 3;
+        assert_eq!(
+            &decoded.data[edge..edge + 3],
+            &[200, 30, 30],
+            "bounds wider than the frame fill the canvas edge"
+        );
     }
 
     #[test]
@@ -2821,7 +2841,7 @@ pub(crate) mod tests {
             path: None,
             closed_path: None,
             origin: (0.0, 0.0),
-            scale: 1.0,
+            scale: (1.0, 1.0),
             dpi: (100.0, 200.0),
             faces: Vec::new(),
             drew: false,
