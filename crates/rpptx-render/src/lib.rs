@@ -364,6 +364,7 @@ pub fn layout_presentation_with_displayed_numbers(
     // Word's 1/24 em.
     const WPS_SYNTHETIC_BOLD_STROKE_EM: f32 = 0.0286;
     let mut fonts = font_manager.all_font_data();
+    fonts.extend(font_manager.metafile_font_data());
     for font in &mut fonts {
         font.synthetic_bold_stroke_em = WPS_SYNTHETIC_BOLD_STROKE_EM;
     }

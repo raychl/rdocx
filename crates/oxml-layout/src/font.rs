@@ -4462,6 +4462,39 @@ impl FontManager {
             .collect()
     }
 
+    /// Regular and bold faces of every family already used by the layout.
+    ///
+    /// Metafile text records request a family and weight independently of the
+    /// page's native runs: a bold-only slide can embed a WMF or EMF whose body
+    /// text is regular. Supplying both faces lets that text resolve to the
+    /// requested weight instead of reusing whichever face the page happened to
+    /// load. Pages without such faces pay nothing extra.
+    pub fn metafile_font_data(&mut self) -> Vec<crate::output::FontData> {
+        let mut families: Vec<String> = Vec::new();
+        for font in &self.fonts {
+            if !families.iter().any(|name| *name == font.family) {
+                families.push(font.family.clone());
+            }
+        }
+        let mut known: Vec<FontId> = self.fonts.iter().map(|font| font.id).collect();
+        let mut extra = Vec::new();
+        for family in families {
+            for bold in [false, true] {
+                let Ok(id) = self.resolve_font_for_metrics(Some(&family), bold, false) else {
+                    continue;
+                };
+                if known.contains(&id) {
+                    continue;
+                }
+                known.push(id);
+                if let Ok(data) = self.font_data(id) {
+                    extra.push(data);
+                }
+            }
+        }
+        extra
+    }
+
     fn get_font(&self, font_id: FontId) -> Result<&LoadedFont> {
         self.fonts
             .iter()
@@ -10250,5 +10283,21 @@ for feature in ['smcp=0','smcp=1']:
         assert!(!symbol_font_family("Wingdings 9"));
         assert!(!symbol_font_family("Calibri"));
         assert!(!symbol_font_family("宋体"));
+    }
+
+    #[test]
+    fn metafile_font_data_adds_missing_bold_face() {
+        let mut manager = FontManager::new_deterministic().unwrap();
+        let regular = manager
+            .resolve_font(Some("Carlito"), false, false)
+            .unwrap();
+        let used = manager.all_font_data();
+        assert_eq!(used.len(), 1);
+        assert!(!used[0].bold);
+        let extra = manager.metafile_font_data();
+        assert_eq!(extra.len(), 1, "regular sibling already used");
+        assert!(extra[0].bold);
+        assert_ne!(extra[0].id, regular);
+        assert!(manager.metafile_font_data().is_empty());
     }
 }
