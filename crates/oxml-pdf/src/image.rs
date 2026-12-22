@@ -880,10 +880,26 @@ fn decode_emf(data: &[u8]) -> Option<DecodedImage> {
     let declared = usize::try_from(emf_u32(data, 48)?).ok()?;
     let data = data.get(..declared)?;
     let scale = (1024 / info.width_px.max(info.height_px)).clamp(1, 8);
-    let (out_w, out_h) = (
-        info.width_px.checked_mul(scale)?,
-        info.height_px.checked_mul(scale)?,
-    );
+    let out_w = info.width_px.checked_mul(scale)?;
+    let frame_aspect = {
+        let (frame_left, frame_top) = (emf_i32(data, 24)?, emf_i32(data, 28)?);
+        let (frame_right, frame_bottom) = (emf_i32(data, 32)?, emf_i32(data, 36)?);
+        let (width, height) = (
+            i64::from(frame_right) - i64::from(frame_left),
+            i64::from(frame_bottom) - i64::from(frame_top),
+        );
+        (width > 0 && height > 0).then(|| height as f64 / width as f64)
+    };
+    // The metafile frame can differ slightly in aspect from its device bounds.
+    // GDI+ keeps the bounds' pixel scale uniform inside a frame-shaped canvas,
+    // leaving the remainder transparent; stretching the bare bounds raster to
+    // the frame would shift and stretch every record.
+    let out_h = match frame_aspect {
+        Some(aspect) if (info.width_px as f64 * aspect - info.height_px as f64).abs() > 0.01 => {
+            (f64::from(out_w) * aspect).round().max(1.0) as u32
+        }
+        _ => info.height_px.checked_mul(scale)?,
+    };
     emf_rgba_bytes(out_w, out_h)?;
     let bounds = (emf_i32(data, 8)?, emf_i32(data, 12)?);
     let positive_bounds = i64::from(emf_i32(data, 16)?) - i64::from(bounds.0) + 1 > 0
@@ -2563,6 +2579,24 @@ pub(crate) mod tests {
             0,
             "clear margin stays transparent"
         );
+    }
+
+    #[test]
+    fn fx281_emf_letterboxes_frame_aspect_after_bounds_scale() {
+        let mut data = fx281_rectangle_emf(200, 100);
+        data[32..36].copy_from_slice(&4000i32.to_le_bytes());
+        data[36..40].copy_from_slice(&2400i32.to_le_bytes());
+        let decoded = decode_image(&data, "image/emf").expect("frame-aspect canvas decodes");
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (1000, 600),
+            "bounds stay uniformly scaled; frame letterboxes the extra rows"
+        );
+        let center = (250 * 1000 + 500) * 3;
+        assert_eq!(&decoded.data[center..center + 3], &[200, 30, 30]);
+        let alpha = decoded.alpha.as_ref().unwrap();
+        assert_eq!(alpha[0], 0, "clear margin stays transparent");
+        assert_eq!(alpha[550 * 1000 + 500], 0, "letterbox rows stay transparent");
     }
 
     #[test]
