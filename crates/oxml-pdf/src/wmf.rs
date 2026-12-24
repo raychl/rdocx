@@ -6,6 +6,7 @@
 //! data. Unsupported records are skipped; malformed input returns `None`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use oxml_layout::FontData;
 
@@ -109,7 +110,7 @@ struct State {
     window_org: (f64, f64),
     window_ext: (f64, f64),
     map_mode: u16,
-    clip: Option<tiny_skia::Mask>,
+    clip: Option<Rc<tiny_skia::Mask>>,
 }
 
 impl Default for State {
@@ -284,13 +285,16 @@ pub(crate) fn draw_metafile_text(
             {
                 let transform =
                     tiny_skia::Transform::from_row(scale, 0.0, 0.0, -scale, pen_x, baseline);
-                pixmap.fill_path(
-                    &path,
-                    &paint,
-                    tiny_skia::FillRule::Winding,
-                    transform,
-                    clip,
-                );
+                if let Some(transformed) = path.clone().transform(transform) {
+                    let glyph_clip = crate::raster::clip_for_path(clip, &transformed, &paint, 2.0);
+                    pixmap.fill_path(
+                        &transformed,
+                        &paint,
+                        tiny_skia::FillRule::Winding,
+                        tiny_skia::Transform::identity(),
+                        glyph_clip,
+                    );
+                }
                 // WPS/Office embeds a bold request against a regular face in
                 // some WMFs; a 1/24-em offset widen matches GDI's simulation.
                 if font.bold && !bold_face {
@@ -302,13 +306,17 @@ pub(crate) fn draw_metafile_text(
                         pen_x + size / 24.0,
                         baseline,
                     );
-                    pixmap.fill_path(
-                        &path,
-                        &paint,
-                        tiny_skia::FillRule::Winding,
-                        bold_transform,
-                        clip,
-                    );
+                    if let Some(transformed) = path.clone().transform(bold_transform) {
+                        let bold_clip =
+                            crate::raster::clip_for_path(clip, &transformed, &paint, 2.0);
+                        pixmap.fill_path(
+                            &transformed,
+                            &paint,
+                            tiny_skia::FillRule::Winding,
+                            tiny_skia::Transform::identity(),
+                            bold_clip,
+                        );
+                    }
                 }
                 drew = true;
             }
@@ -316,6 +324,80 @@ pub(crate) fn draw_metafile_text(
         pen_x += advances.get(index).copied().unwrap_or(size);
     }
     drew
+}
+
+/// Intersect an existing clip mask with an axis-aligned rectangle in place.
+///
+/// Matches `fill_path(rect) -> (dst * src + 127) / 255` on every pixel while
+/// only scanning the rectangle's pixel bounding box. Outside that box the new
+/// rect coverage is zero, so those rows and columns are cleared directly.
+fn intersect_clip_rect_mask(mask: &mut tiny_skia::Mask, rect: tiny_skia::Rect) -> Option<()> {
+    let width = mask.width() as i64;
+    let height = mask.height() as i64;
+    if width == 0 || height == 0 {
+        return Some(());
+    }
+    let (left, top, right, bottom) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let ix0 = (f64::from(left.floor()) as i64 - 1).clamp(0, width);
+    let ix1 = (f64::from(right.ceil()) as i64 + 1).clamp(0, width);
+    let iy0 = (f64::from(top.floor()) as i64 - 1).clamp(0, height);
+    let iy1 = (f64::from(bottom.ceil()) as i64 + 1).clamp(0, height);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        mask.data_mut().fill(0);
+        return Some(());
+    }
+    let bw = (ix1 - ix0) as u32;
+    let bh = (iy1 - iy0) as u32;
+    let mut local = tiny_skia::Mask::new(bw, bh)?;
+    let mut builder = tiny_skia::PathBuilder::new();
+    let local_rect = tiny_skia::Rect::from_ltrb(
+        left - ix0 as f32,
+        top - iy0 as f32,
+        right - ix0 as f32,
+        bottom - iy0 as f32,
+    )?;
+    builder.push_rect(local_rect);
+    let local_path = builder.finish()?;
+    local.fill_path(
+        &local_path,
+        tiny_skia::FillRule::Winding,
+        true,
+        tiny_skia::Transform::identity(),
+    );
+
+    let width = width as usize;
+    let height = height as usize;
+    let bw = bw as usize;
+    let ix0 = ix0 as usize;
+    let ix1 = ix1 as usize;
+    let iy0 = iy0 as usize;
+    let iy1 = iy1 as usize;
+    let data = mask.data_mut();
+    if iy0 > 0 {
+        data[..iy0 * width].fill(0);
+    }
+    if iy1 < height {
+        data[iy1 * width..].fill(0);
+    }
+    let local_data = local.data();
+    for y in iy0..iy1 {
+        let row = &mut data[y * width..(y + 1) * width];
+        if ix0 > 0 {
+            row[..ix0].fill(0);
+        }
+        if ix1 < width {
+            row[ix1..].fill(0);
+        }
+        let row_local = &local_data[(y - iy0) * bw..(y - iy0 + 1) * bw];
+        for (dst, &src) in row[ix0..ix1].iter_mut().zip(row_local.iter()) {
+            if src == 0 {
+                *dst = 0;
+            } else if src != 255 {
+                *dst = ((u16::from(*dst) * u16::from(src) + 127) / 255) as u8;
+            }
+        }
+    }
+    Some(())
 }
 
 struct Player<'a> {
@@ -326,6 +408,9 @@ struct Player<'a> {
     faces: Vec<FaceEntry<'a>>,
     /// Logical-to-pixel fallback scale for map modes without window extents.
     fallback_unit: (f64, f64),
+    /// Clips created from the canvas edge (a saved/restored DC toggles between
+    /// none and the same rectangle repeatedly in Office-generated WMFs).
+    clip_rect_cache: Vec<([u32; 4], Rc<tiny_skia::Mask>)>,
     drew: bool,
 }
 
@@ -426,8 +511,10 @@ impl<'a> Player<'a> {
                 if relative < 0 {
                     let depth = usize::from(relative.unsigned_abs());
                     let index = self.saved.len().checked_sub(depth)?;
-                    self.state = self.saved[index].clone();
-                    self.saved.truncate(index);
+                    if index < self.saved.len() {
+                        self.state = self.saved.swap_remove(index);
+                        self.saved.truncate(index);
+                    }
                 }
             }
             META_INTERSECTCLIPRECT => {
@@ -439,25 +526,46 @@ impl<'a> Player<'a> {
                 let (x1, y1) = self.map(right, bottom);
                 let rect =
                     tiny_skia::Rect::from_ltrb(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))?;
-                let mut builder = tiny_skia::PathBuilder::new();
-                builder.push_rect(rect);
-                let path = builder.finish()?;
-                let mut mask = tiny_skia::Mask::new(self.pixmap.width(), self.pixmap.height())?;
-                mask.fill_path(
-                    &path,
-                    tiny_skia::FillRule::Winding,
-                    true,
-                    tiny_skia::Transform::identity(),
-                );
-                self.state.clip = match self.state.clip.take() {
+                match self.state.clip.take() {
                     Some(mut current) => {
-                        for (dst, src) in current.data_mut().iter_mut().zip(mask.data()) {
-                            *dst = ((u16::from(*dst) * u16::from(*src) + 127) / 255) as u8;
-                        }
-                        Some(current)
+                        intersect_clip_rect_mask(Rc::make_mut(&mut current), rect)?;
+                        self.state.clip = Some(current);
                     }
-                    None => Some(mask),
-                };
+                    None => {
+                        let key = [
+                            rect.left().to_bits(),
+                            rect.top().to_bits(),
+                            rect.right().to_bits(),
+                            rect.bottom().to_bits(),
+                        ];
+                        let cached = self
+                            .clip_rect_cache
+                            .iter()
+                            .find(|(cached_key, _)| *cached_key == key)
+                            .map(|(_, mask)| Rc::clone(mask));
+                        if let Some(cached) = cached {
+                            self.state.clip = Some(cached);
+                        } else {
+                            let mut builder = tiny_skia::PathBuilder::new();
+                            builder.push_rect(rect);
+                            let path = builder.finish()?;
+                            let mut mask =
+                                tiny_skia::Mask::new(self.pixmap.width(), self.pixmap.height())?;
+                            mask.fill_path(
+                                &path,
+                                tiny_skia::FillRule::Winding,
+                                true,
+                                tiny_skia::Transform::identity(),
+                            );
+                            let mask = Rc::new(mask);
+                            if self.clip_rect_cache.len() >= 4 {
+                                self.clip_rect_cache.remove(0);
+                            }
+                            self.clip_rect_cache.push((key, Rc::clone(&mask)));
+                            self.state.clip = Some(mask);
+                        }
+                    }
+                }
             }
             META_SELECTCLIPREGION => {
                 let region = i16_at(params, 0)?;
@@ -550,17 +658,19 @@ impl<'a> Player<'a> {
                     let mut paint = tiny_skia::Paint::default();
                     paint.set_color(colour);
                     paint.anti_alias = true;
+                    let fill_clip =
+                        crate::raster::clip_for_path(clip.as_deref(), &path, &paint, 2.0);
                     self.pixmap.fill_path(
                         &path,
                         &paint,
                         tiny_skia::FillRule::Winding,
                         tiny_skia::Transform::identity(),
-                        clip.as_ref(),
+                        fill_clip,
                     );
                     self.drew = true;
                 }
                 if let Some(pen) = self.state.pen {
-                    self.stroke(&path, pen, clip.as_ref());
+                    self.stroke(&path, pen, clip.as_deref());
                 }
             }
             META_EXTTEXTOUT => {
@@ -582,12 +692,13 @@ impl<'a> Player<'a> {
             line_join: tiny_skia::LineJoin::Miter,
             ..tiny_skia::Stroke::default()
         };
+        let stroke_clip = crate::raster::clip_for_path(clip, path, &paint, width * 4.0 + 2.0);
         self.pixmap.stroke_path(
             path,
             &paint,
             &stroke,
             tiny_skia::Transform::identity(),
-            clip,
+            stroke_clip,
         );
         self.drew = true;
     }
@@ -675,7 +786,7 @@ impl<'a> Player<'a> {
             self.state.text_colour,
             start_x,
             baseline,
-            clip.as_ref(),
+            clip.as_deref(),
         ) {
             self.drew = true;
         }
@@ -801,6 +912,7 @@ pub(crate) fn decode_wmf(data: &[u8], fonts: &[FontData]) -> Option<DecodedImage
         pixmap,
         faces,
         fallback_unit,
+        clip_rect_cache: Vec::new(),
         drew: false,
     };
     let mut offset = records_start;
@@ -813,7 +925,8 @@ pub(crate) fn decode_wmf(data: &[u8], fonts: &[FontData]) -> Option<DecodedImage
             break;
         }
         let params = &data[offset + 6..end];
-        if player.play(kind, params).is_none() {
+        let result = player.play(kind, params);
+        if result.is_none() {
             break;
         }
         offset = end;
@@ -829,14 +942,25 @@ pub(crate) fn decode_wmf(data: &[u8], fonts: &[FontData]) -> Option<DecodedImage
     }
     let pixmap = player.pixmap;
     let pixel_count = pixmap.width() as usize * pixmap.height() as usize;
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    let mut alpha = Vec::with_capacity(pixel_count);
-    for pixel in pixmap.pixels() {
+    let mut rgb = vec![0u8; pixel_count * 3];
+    let mut alpha = vec![0u8; pixel_count];
+    let mut opaque = true;
+    for ((pixel, rgb), alpha) in pixmap
+        .pixels()
+        .iter()
+        .zip(rgb.chunks_exact_mut(3))
+        .zip(alpha.iter_mut())
+    {
         let colour = pixel.demultiply();
-        rgb.extend_from_slice(&[colour.red(), colour.green(), colour.blue()]);
-        alpha.push(colour.alpha());
+        rgb[0] = colour.red();
+        rgb[1] = colour.green();
+        rgb[2] = colour.blue();
+        let a = colour.alpha();
+        *alpha = a;
+        if a != 255 {
+            opaque = false;
+        }
     }
-    let opaque = alpha.iter().all(|&value| value == 255);
     Some(DecodedImage {
         data: rgb,
         alpha: (!opaque).then_some(alpha),
@@ -893,11 +1017,7 @@ fn collect_emf_families(data: &[u8], families: &mut Vec<String>) {
         let Ok(size) = usize::try_from(size) else {
             break;
         };
-        if size < 8
-            || size % 4 != 0
-            || offset
-                .checked_add(size)
-                .is_none_or(|end| end > data.len())
+        if size < 8 || size % 4 != 0 || offset.checked_add(size).is_none_or(|end| end > data.len())
         {
             break;
         }
@@ -949,10 +1069,8 @@ fn collect_wmf_families(data: &[u8], families: &mut Vec<String>) {
                     .position(|byte| *byte == 0)
                     .unwrap_or(raw.len())
                     .min(32);
-                if let Some(name) =
-                    encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(
-                        &raw[..length],
-                    )
+                if let Some(name) = encoding_rs::GBK
+                    .decode_without_bom_handling_and_without_replacement(&raw[..length])
                 {
                     push_metafile_family(families, &name);
                 }
@@ -1250,5 +1368,52 @@ mod tests {
         let at = |x: usize, y: usize| pixel(&decoded, x, y);
         assert_eq!(at(50, 50), [255, 255, 255]);
         assert_ne!(at(5, 5), [0, 0, 0]);
+    }
+
+    #[test]
+    fn intersect_clip_rect_matches_full_mask_reference() {
+        let sizes = [(7usize, 5usize), (64, 48), (120, 90)];
+        let rects = [
+            (0.0f32, 0.0, 2.0, 2.0),
+            (2.3, 1.7, 5.2, 4.1),
+            (-3.5, -2.25, 10.75, 8.5),
+            (50.5, 40.25, 200.0, 180.0),
+            (-50.0, -50.0, -10.25, -10.25),
+            (200.25, 150.5, 260.75, 190.0),
+        ];
+        let mut seed = 0x6d2b_79f5u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 24
+        };
+        for &(width, height) in &sizes {
+            for &(left, top, right, bottom) in &rects {
+                let rect = tiny_skia::Rect::from_ltrb(left, top, right, bottom).expect("rect");
+                let mut mask = tiny_skia::Mask::new(width as u32, height as u32).expect("mask");
+                for byte in mask.data_mut() {
+                    *byte = next() as u8;
+                }
+                let mut expected = mask.clone();
+                let mut builder = tiny_skia::PathBuilder::new();
+                builder.push_rect(rect);
+                let mut incoming =
+                    tiny_skia::Mask::new(width as u32, height as u32).expect("incoming");
+                incoming.fill_path(
+                    &builder.finish().expect("path"),
+                    tiny_skia::FillRule::Winding,
+                    true,
+                    tiny_skia::Transform::identity(),
+                );
+                for (dst, src) in expected.data_mut().iter_mut().zip(incoming.data()) {
+                    *dst = ((u16::from(*dst) * u16::from(*src) + 127) / 255) as u8;
+                }
+                super::intersect_clip_rect_mask(&mut mask, rect).expect("intersect");
+                assert_eq!(
+                    mask.data(),
+                    expected.data(),
+                    "size {width}x{height} rect {left},{top},{right},{bottom}"
+                );
+            }
+        }
     }
 }

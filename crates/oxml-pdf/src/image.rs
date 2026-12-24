@@ -1,5 +1,7 @@
 //! Image embedding for PDF output (JPEG pass-through, PNG decompression).
 
+use std::rc::Rc;
+
 use oxml_media::{ImageFormat, probe};
 
 /// Decoded image data ready for PDF embedding.
@@ -76,14 +78,18 @@ fn png_paints_visible_pixel(data: &[u8]) -> Option<bool> {
         palette_alpha,
         unfiltered,
         channels,
+        paints_visible,
         ..
-    } = decode_png_raster(data, true)?;
+    } = decode_png_raster_visibility(data)?;
+    if color_type == 3 && palette.len() < 3 {
+        return None;
+    }
+    if let Some(visible) = paints_visible {
+        return Some(visible);
+    }
     match color_type {
         0 | 2 | 4 => Some(true),
         3 => {
-            if palette.len() < 3 {
-                return None;
-            }
             let pixel_count = unfiltered.len() / channels;
             Some(
                 unfiltered
@@ -359,13 +365,43 @@ struct PngRaster {
     palette_alpha: Vec<u8>,
     unfiltered: Vec<u8>,
     channels: usize,
+    /// Visibility-only decodes stop as soon as paint status is known.
+    paints_visible: Option<bool>,
 }
 
 /// Parse a PNG container, inflate its IDAT stream and unfilter the scanlines.
 /// `bounded_inflate` limits the stream to the expected scanline size, matching
 /// the render size gate; the unbounded form keeps the raster decoder's
 /// established tolerance for trailing decompressed bytes.
+/// Inflate a zlib stream straight into a buffer sized for the expected raster
+/// instead of letting the generic helper repeatedly resize (and re-zero) it.
+fn inflate_png_zlib(data: &[u8], expected: usize, bounded: bool) -> Option<Vec<u8>> {
+    use zune_inflate::{DeflateDecoder, DeflateOptions};
+    let limit = if bounded {
+        expected.max(1)
+    } else {
+        expected.saturating_mul(2).max(1 << 20)
+    };
+    let options = DeflateOptions::default()
+        .set_size_hint(expected.max(1))
+        .set_limit(limit);
+    let mut decoder = DeflateDecoder::new_with_options(data, options);
+    decoder.decode_zlib().ok()
+}
+
 fn decode_png_raster(data: &[u8], bounded_inflate: bool) -> Option<PngRaster> {
+    decode_png_raster_mode(data, bounded_inflate, false)
+}
+
+fn decode_png_raster_visibility(data: &[u8]) -> Option<PngRaster> {
+    decode_png_raster_mode(data, true, true)
+}
+
+fn decode_png_raster_mode(
+    data: &[u8],
+    bounded_inflate: bool,
+    visibility: bool,
+) -> Option<PngRaster> {
     // Validate PNG signature
     if data.len() < 8 || &data[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -470,13 +506,73 @@ fn decode_png_raster(data: &[u8], bounded_inflate: bool) -> Option<PngRaster> {
         )?;
     }
     // Decompress the IDAT data (zlib deflate)
-    let decompressed = if bounded_inflate {
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat_data, expected).ok()?
-    } else {
-        miniz_oxide::inflate::decompress_to_vec_zlib(&idat_data).ok()?
-    };
+    let decompressed = inflate_png_zlib(&idat_data, expected, bounded_inflate)?;
     if decompressed.len() < expected {
         return None;
+    }
+    if visibility && interlace == 0 {
+        // Grayscale, RGB and grayscale+alpha always count as painted; indexed
+        // and RGBA only need the first row whose alpha (or palette entry) is
+        // non-zero.
+        if matches!(color_type, 0 | 2 | 4) {
+            return Some(PngRaster {
+                width,
+                height,
+                color_type,
+                palette,
+                palette_alpha,
+                unfiltered: Vec::new(),
+                channels,
+                paints_visible: Some(true),
+            });
+        }
+        if matches!(color_type, 3 | 6) {
+            let mut previous = vec![0u8; stride];
+            let mut row = vec![0u8; stride];
+            let mut cursor = 0usize;
+            let mut visible = false;
+            for y in 0..height_usize {
+                let filter = *decompressed.get(cursor)?;
+                cursor = cursor.checked_add(1)?;
+                let end = cursor.checked_add(stride)?;
+                let raw = decompressed.get(cursor..end)?;
+                cursor = end;
+                let filter = if filter > 4 { 0 } else { filter };
+                if y == 0 {
+                    unfilter_png_row_with_previous(raw, None, &mut row, channels, filter)?;
+                } else {
+                    unfilter_png_row_with_previous(
+                        raw,
+                        Some(&previous),
+                        &mut row,
+                        channels,
+                        filter,
+                    )?;
+                }
+                let row_visible = if color_type == 3 {
+                    row.iter().any(|&index| {
+                        palette_alpha.get(index as usize).copied().unwrap_or(255) != 0
+                    })
+                } else {
+                    row.chunks_exact(4).any(|pixel| pixel[3] != 0)
+                };
+                if row_visible {
+                    visible = true;
+                    break;
+                }
+                std::mem::swap(&mut row, &mut previous);
+            }
+            return Some(PngRaster {
+                width,
+                height,
+                color_type,
+                palette,
+                palette_alpha,
+                unfiltered: Vec::new(),
+                channels,
+                paints_visible: Some(visible),
+            });
+        }
     }
     let mut unfiltered = vec![0u8; output_bytes];
     let mut cursor = 0usize;
@@ -486,36 +582,51 @@ fn decode_png_raster(data: &[u8], bounded_inflate: bool) -> Option<PngRaster> {
         }
         let pass_width = (width_usize - 1 - x0) / dx + 1;
         let pass_stride = pass_width.checked_mul(channels)?;
-        let mut previous = vec![0u8; pass_stride];
-        let mut row = vec![0u8; pass_stride];
-        for y in (y0..height_usize).step_by(dy) {
-            let filter = *decompressed.get(cursor)?;
-            cursor = cursor.checked_add(1)?;
-            let end = cursor.checked_add(pass_stride)?;
-            let raw = decompressed.get(cursor..end)?;
-            // Keep the established noninterlaced unknown-filter passthrough.
-            // Adam7 has no such legacy representation and rejects bad filters.
-            let filter = if interlace == 0 && filter > 4 {
-                0
-            } else {
-                filter
-            };
-            unfilter_png_row(raw, &previous, &mut row, channels, filter)?;
-            if interlace == 0 {
+        if interlace == 0 {
+            // Non-interlaced PNGs only have a single full-width pass, so each
+            // unfiltered row can be written straight into the output buffer.
+            for y in y0..height_usize {
+                let filter = *decompressed.get(cursor)?;
+                cursor = cursor.checked_add(1)?;
+                let end = cursor.checked_add(pass_stride)?;
+                let raw = decompressed.get(cursor..end)?;
+                // Keep the established noninterlaced unknown-filter passthrough.
+                let filter = if filter > 4 { 0 } else { filter };
                 let start = y * stride;
-                unfiltered[start..start + pass_stride].copy_from_slice(&row);
-            } else {
+                let out_end = start.checked_add(pass_stride)?;
+                let (head, tail) = unfiltered.split_at_mut(start);
+                let out = tail.get_mut(..pass_stride)?;
+                let _ = out_end;
+                if y == y0 {
+                    unfilter_png_row_with_previous(raw, None, out, channels, filter)?;
+                } else {
+                    let previous = head.get(start - pass_stride..start)?;
+                    unfilter_png_row_with_previous(raw, Some(previous), out, channels, filter)?;
+                }
+                cursor = end;
+            }
+        } else {
+            let mut previous = vec![0u8; pass_stride];
+            let mut row = vec![0u8; pass_stride];
+            for y in (y0..height_usize).step_by(dy) {
+                let filter = *decompressed.get(cursor)?;
+                cursor = cursor.checked_add(1)?;
+                let end = cursor.checked_add(pass_stride)?;
+                let raw = decompressed.get(cursor..end)?;
+                if filter > 4 {
+                    return None;
+                }
+                unfilter_png_row_with_previous(raw, Some(&previous), &mut row, channels, filter)?;
                 for (column, x) in (x0..width_usize).step_by(dx).enumerate() {
                     let destination = y * stride + x * channels;
                     unfiltered[destination..destination + channels]
                         .copy_from_slice(&row[column * channels..(column + 1) * channels]);
                 }
+                std::mem::swap(&mut row, &mut previous);
+                cursor = end;
             }
-            std::mem::swap(&mut row, &mut previous);
-            cursor = end;
         }
     }
-
     Some(PngRaster {
         width,
         height,
@@ -524,6 +635,7 @@ fn decode_png_raster(data: &[u8], bounded_inflate: bool) -> Option<PngRaster> {
         palette_alpha,
         unfiltered,
         channels,
+        paints_visible: None,
     })
 }
 
@@ -537,6 +649,7 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         palette_alpha,
         unfiltered,
         channels,
+        paints_visible: _,
     } = decode_png_raster(data, false)?;
 
     // Separate color and alpha channels
@@ -605,11 +718,16 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         4 => {
             // Grayscale + Alpha
             let pixel_count = unfiltered.len() / channels;
-            let mut gray = Vec::with_capacity(pixel_count);
-            let mut alpha = Vec::with_capacity(pixel_count);
-            for i in 0..pixel_count {
-                gray.push(unfiltered[i * 2]);
-                alpha.push(unfiltered[i * 2 + 1]);
+            let source = &unfiltered[..pixel_count * channels];
+            let mut gray = vec![0u8; pixel_count];
+            let mut alpha = vec![0u8; pixel_count];
+            for ((out_gray, out_alpha), pixel) in gray
+                .iter_mut()
+                .zip(alpha.iter_mut())
+                .zip(source.chunks_exact(2))
+            {
+                *out_gray = pixel[0];
+                *out_alpha = pixel[1];
             }
             Some(DecodedImage {
                 data: gray,
@@ -623,15 +741,20 @@ fn decode_png(data: &[u8]) -> Option<DecodedImage> {
         6 => {
             // RGBA
             let pixel_count = unfiltered.len() / channels;
-            let mut rgb = Vec::with_capacity(pixel_count * 3);
-            let mut alpha = Vec::with_capacity(pixel_count);
+            let source = &unfiltered[..pixel_count * channels];
+            let mut rgb = vec![0u8; pixel_count * 3];
+            let mut alpha = vec![0u8; pixel_count];
             let mut all_opaque = true;
-            for i in 0..pixel_count {
-                rgb.push(unfiltered[i * 4]);
-                rgb.push(unfiltered[i * 4 + 1]);
-                rgb.push(unfiltered[i * 4 + 2]);
-                let a = unfiltered[i * 4 + 3];
-                alpha.push(a);
+            for ((rgb_out, alpha_out), pixel) in rgb
+                .chunks_exact_mut(3)
+                .zip(alpha.iter_mut())
+                .zip(source.chunks_exact(4))
+            {
+                rgb_out[0] = pixel[0];
+                rgb_out[1] = pixel[1];
+                rgb_out[2] = pixel[2];
+                let a = pixel[3];
+                *alpha_out = a;
                 if a != 255 {
                     all_opaque = false;
                 }
@@ -824,11 +947,255 @@ fn unfilter_png_row(
     channels: usize,
     filter: u8,
 ) -> Option<()> {
+    unfilter_png_row_with_previous(raw, Some(previous), out, channels, filter)
+}
+
+#[inline(always)]
+fn unfilter_png_up(raw: &[u8], previous: Option<&[u8]>, out: &mut [u8]) {
+    let Some(previous) = previous else {
+        out.copy_from_slice(raw);
+        return;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: all three slices are valid for `raw.len()` bytes.
+        unsafe {
+            up_add_sse2(raw.as_ptr(), previous.as_ptr(), out.as_mut_ptr(), raw.len());
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: all three slices are valid for `raw.len()` bytes.
+        unsafe {
+            up_add_neon(raw.as_ptr(), previous.as_ptr(), out.as_mut_ptr(), raw.len());
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        for ((o, &r), &p) in out.iter_mut().zip(raw.iter()).zip(previous.iter()) {
+            *o = r.wrapping_add(p);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn up_add_sse2(raw: *const u8, previous: *const u8, out: *mut u8, len: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` and all pointers cover `len` bytes.
+        unsafe {
+            let a = _mm_loadu_si128(raw.add(i) as *const __m128i);
+            let b = _mm_loadu_si128(previous.add(i) as *const __m128i);
+            _mm_storeu_si128(out.add(i) as *mut __m128i, _mm_add_epi8(a, b));
+        }
+        i += 16;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        unsafe { *out.add(i) = (*raw.add(i)).wrapping_add(*previous.add(i)) };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn up_add_neon(raw: *const u8, previous: *const u8, out: *mut u8, len: usize) {
+    use std::arch::aarch64::*;
+    let mut i = 0;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` and all pointers cover `len` bytes.
+        unsafe {
+            let a = vld1q_u8(raw.add(i));
+            let b = vld1q_u8(previous.add(i));
+            vst1q_u8(out.add(i), vaddq_u8(a, b));
+        }
+        i += 16;
+    }
+    while i < len {
+        // SAFETY: `i < len`.
+        unsafe { *out.add(i) = (*raw.add(i)).wrapping_add(*previous.add(i)) };
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn paeth_fast(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+#[inline(always)]
+unsafe fn unfilter_sub_pixels<const C: usize>(raw: *const u8, out: *mut u8, pixels: usize) {
+    let mut left = [0u8; C];
+    for pixel in 0..pixels {
+        let base = pixel * C;
+        for channel in 0..C {
+            // SAFETY: `base + channel < pixels * C <= raw.len() == out.len()`.
+            unsafe {
+                let value = (*raw.add(base + channel)).wrapping_add(left[channel]);
+                *out.add(base + channel) = value;
+                left[channel] = value;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn unfilter_average_pixels<const C: usize>(
+    raw: *const u8,
+    previous: Option<*const u8>,
+    out: *mut u8,
+    pixels: usize,
+) {
+    let mut left = [0i32; C];
+    match previous {
+        Some(previous) => {
+            for pixel in 0..pixels {
+                let base = pixel * C;
+                for channel in 0..C {
+                    // SAFETY: `base + channel < pixels * C`.
+                    let up = unsafe { i32::from(*previous.add(base + channel)) };
+                    let predictor = ((left[channel] + up) >> 1) as u8;
+                    let value = unsafe { (*raw.add(base + channel)).wrapping_add(predictor) };
+                    unsafe { *out.add(base + channel) = value };
+                    left[channel] = i32::from(value);
+                }
+            }
+        }
+        None => {
+            for pixel in 0..pixels {
+                let base = pixel * C;
+                for channel in 0..C {
+                    let predictor = (left[channel] >> 1) as u8;
+                    let value = unsafe { (*raw.add(base + channel)).wrapping_add(predictor) };
+                    unsafe { *out.add(base + channel) = value };
+                    left[channel] = i32::from(value);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn unfilter_paeth_pixels<const C: usize>(
+    raw: *const u8,
+    previous: Option<*const u8>,
+    out: *mut u8,
+    pixels: usize,
+) {
+    let mut left = [0i32; C];
+    let mut upper_left = [0i32; C];
+    match previous {
+        Some(previous) => {
+            for pixel in 0..pixels {
+                let base = pixel * C;
+                for channel in 0..C {
+                    // SAFETY: `base + channel < pixels * C`.
+                    let up = unsafe { i32::from(*previous.add(base + channel)) };
+                    let predictor = paeth_fast(left[channel], up, upper_left[channel]);
+                    let value = unsafe { (*raw.add(base + channel)).wrapping_add(predictor) };
+                    unsafe { *out.add(base + channel) = value };
+                    upper_left[channel] = up;
+                    left[channel] = i32::from(value);
+                }
+            }
+        }
+        None => {
+            for pixel in 0..pixels {
+                let base = pixel * C;
+                for channel in 0..C {
+                    let predictor = paeth_fast(left[channel], 0, 0);
+                    let value = unsafe { (*raw.add(base + channel)).wrapping_add(predictor) };
+                    unsafe { *out.add(base + channel) = value };
+                    left[channel] = i32::from(value);
+                }
+            }
+        }
+    }
+}
+
+fn unfilter_png_row_with_previous(
+    raw: &[u8],
+    previous: Option<&[u8]>,
+    out: &mut [u8],
+    channels: usize,
+    filter: u8,
+) -> Option<()> {
+    let n = raw.len();
+    if out.len() != n || previous.is_some_and(|p| p.len() < n) {
+        return None;
+    }
+    if channels == 0 || channels > n {
+        return None;
+    }
+    let pixels = n / channels;
+    if n % channels == 0 && (1..=4).contains(&channels) {
+        match filter {
+            0 => out.copy_from_slice(raw),
+            2 => unfilter_png_up(raw, previous, out),
+            1 => {
+                // SAFETY: output/raw cover `pixels * channels == n` bytes.
+                unsafe {
+                    let raw_ptr = raw.as_ptr();
+                    let out_ptr = out.as_mut_ptr();
+                    match channels {
+                        1 => unfilter_sub_pixels::<1>(raw_ptr, out_ptr, pixels),
+                        2 => unfilter_sub_pixels::<2>(raw_ptr, out_ptr, pixels),
+                        3 => unfilter_sub_pixels::<3>(raw_ptr, out_ptr, pixels),
+                        _ => unfilter_sub_pixels::<4>(raw_ptr, out_ptr, pixels),
+                    }
+                }
+            }
+            3 => {
+                let previous_ptr = previous.map(|p| p.as_ptr());
+                // SAFETY: pointers cover `pixels * channels == n` bytes.
+                unsafe {
+                    let raw_ptr = raw.as_ptr();
+                    let out_ptr = out.as_mut_ptr();
+                    match channels {
+                        1 => unfilter_average_pixels::<1>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        2 => unfilter_average_pixels::<2>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        3 => unfilter_average_pixels::<3>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        _ => unfilter_average_pixels::<4>(raw_ptr, previous_ptr, out_ptr, pixels),
+                    }
+                }
+            }
+            4 => {
+                let previous_ptr = previous.map(|p| p.as_ptr());
+                // SAFETY: pointers cover `pixels * channels == n` bytes.
+                unsafe {
+                    let raw_ptr = raw.as_ptr();
+                    let out_ptr = out.as_mut_ptr();
+                    match channels {
+                        1 => unfilter_paeth_pixels::<1>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        2 => unfilter_paeth_pixels::<2>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        3 => unfilter_paeth_pixels::<3>(raw_ptr, previous_ptr, out_ptr, pixels),
+                        _ => unfilter_paeth_pixels::<4>(raw_ptr, previous_ptr, out_ptr, pixels),
+                    }
+                }
+            }
+            _ => return None,
+        }
+        return Some(());
+    }
     for (i, &value) in raw.iter().enumerate() {
         let left = if i >= channels { out[i - channels] } else { 0 };
-        let up = previous[i];
+        let up = previous.map_or(0, |p| p[i]);
         let upper_left = if i >= channels {
-            previous[i - channels]
+            previous.map_or(0, |p| p[i - channels])
         } else {
             0
         };
@@ -915,10 +1282,7 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
             f64::from(frame_left) / 100.0 * dpi.0 / 25.4,
             f64::from(frame_top) / 100.0 * dpi.1 / 25.4,
         );
-        let scale = (
-            25.4 * pixels_per_mm / dpi.0,
-            25.4 * pixels_per_mm / dpi.1,
-        );
+        let scale = (25.4 * pixels_per_mm / dpi.0, 25.4 * pixels_per_mm / dpi.1);
         (out_w, out_h, origin, scale)
     } else {
         let out_w = info.width_px.checked_mul(bounds_scale)?;
@@ -949,6 +1313,7 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
         scale,
         dpi,
         faces: crate::wmf::build_face_entries(fonts),
+        copy_clip_cache: None,
         drew: false,
     };
     let mut offset = usize::try_from(emf_u32(data, 4)?).ok()?;
@@ -970,14 +1335,25 @@ fn decode_emf(data: &[u8], fonts: &[oxml_layout::FontData]) -> Option<DecodedIma
     }
 
     let pixel_count = pixmap.width() as usize * pixmap.height() as usize;
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    let mut alpha = Vec::with_capacity(pixel_count);
-    for pixel in pixmap.pixels() {
+    let mut rgb = vec![0u8; pixel_count * 3];
+    let mut alpha = vec![0u8; pixel_count];
+    let mut opaque = true;
+    for ((pixel, rgb), alpha) in pixmap
+        .pixels()
+        .iter()
+        .zip(rgb.chunks_exact_mut(3))
+        .zip(alpha.iter_mut())
+    {
         let colour = pixel.demultiply();
-        rgb.extend_from_slice(&[colour.red(), colour.green(), colour.blue()]);
-        alpha.push(colour.alpha());
+        rgb[0] = colour.red();
+        rgb[1] = colour.green();
+        rgb[2] = colour.blue();
+        let a = colour.alpha();
+        *alpha = a;
+        if a != 255 {
+            opaque = false;
+        }
     }
-    let opaque = alpha.iter().all(|&value| value == 255);
     Some(DecodedImage {
         data: rgb,
         alpha: (!opaque).then_some(alpha),
@@ -1047,7 +1423,7 @@ struct EmfState {
     text_align: u32,
     fill_rule: tiny_skia::FillRule,
     current: (f64, f64),
-    clip: Option<tiny_skia::Mask>,
+    clip: Option<Rc<tiny_skia::Mask>>,
 }
 
 impl Default for EmfState {
@@ -1075,6 +1451,8 @@ struct EmfPlayer<'a> {
     state: EmfState,
     saved: Vec<EmfState>,
     objects: std::collections::HashMap<u32, EmfObject>,
+    /// Last `EXTSELECTCLIPRGN` RGN_COPY input bytes and the mask they built.
+    copy_clip_cache: Option<(Vec<u8>, Rc<tiny_skia::Mask>)>,
     /// The figure being built inside BEGINPATH and ENDPATH.
     path: Option<tiny_skia::PathBuilder>,
     /// The path ENDPATH closed, for FILLPATH and STROKEPATH.
@@ -1206,7 +1584,7 @@ impl EmfPlayer<'_> {
             self.state.text_colour,
             start_x,
             baseline,
-            clip.as_ref(),
+            clip.as_deref(),
         ) {
             self.drew = true;
         }
@@ -1312,7 +1690,7 @@ impl EmfPlayer<'_> {
                 }
                 let depth = usize::try_from(relative.unsigned_abs()).ok()?;
                 let index = self.saved.len().checked_sub(depth)?;
-                self.state = self.saved[index].clone();
+                self.state = self.saved.swap_remove(index);
                 self.saved.truncate(index);
             }
             35 | 36 => {
@@ -1532,11 +1910,18 @@ impl EmfPlayer<'_> {
                 if required > rgn_data.len() {
                     return None;
                 }
+                if mode == 5
+                    && let Some((key, cached)) = &self.copy_clip_cache
+                    && key.as_slice() == rgn_data
+                {
+                    self.state.clip = Some(Rc::clone(cached));
+                    return Some(());
+                }
                 let mut builder = tiny_skia::PathBuilder::new();
                 for idx in 0..rect_count {
                     let base = 32 + idx * 16;
-                    let left =
-                        ((f64::from(emf_i32(rgn_data, base)?) - self.origin.0) * self.scale.0) as f32;
+                    let left = ((f64::from(emf_i32(rgn_data, base)?) - self.origin.0)
+                        * self.scale.0) as f32;
                     let top = ((f64::from(emf_i32(rgn_data, base + 4)?) - self.origin.1)
                         * self.scale.1) as f32;
                     let right = ((f64::from(emf_i32(rgn_data, base + 8)?) - self.origin.0)
@@ -1553,6 +1938,11 @@ impl EmfPlayer<'_> {
                     }
                 }
                 self.apply_clip_path(builder.finish(), tiny_skia::FillRule::Winding, mode, pixmap)?;
+                if mode == 5
+                    && let Some(clip) = &self.state.clip
+                {
+                    self.copy_clip_cache = Some((rgn_data.to_vec(), Rc::clone(clip)));
+                }
             }
             59 => {
                 self.path = Some(tiny_skia::PathBuilder::new());
@@ -1706,12 +2096,13 @@ impl EmfPlayer<'_> {
         let mut paint = tiny_skia::Paint::default();
         paint.set_color(colour);
         paint.anti_alias = true;
+        let clip = crate::raster::clip_for_path(self.state.clip.as_deref(), path, &paint, 2.0);
         pixmap.fill_path(
             path,
             &paint,
             self.state.fill_rule,
             tiny_skia::Transform::identity(),
-            self.state.clip.as_ref(),
+            clip,
         );
         self.drew = true;
     }
@@ -1773,12 +2164,18 @@ impl EmfPlayer<'_> {
             },
             ..tiny_skia::Stroke::default()
         };
+        let clip = crate::raster::clip_for_path(
+            self.state.clip.as_deref(),
+            path,
+            &paint,
+            stroke.width * 4.0 + 2.0,
+        );
         pixmap.stroke_path(
             path,
             &paint,
             &stroke,
             tiny_skia::Transform::identity(),
-            self.state.clip.as_ref(),
+            clip,
         );
         self.drew = true;
     }
@@ -1918,7 +2315,7 @@ impl EmfPlayer<'_> {
                 let coverage = self
                     .state
                     .clip
-                    .as_ref()
+                    .as_deref()
                     .map_or(255u8, |mask| mask.data()[y as usize * width + x as usize]);
                 if coverage == 0 {
                     continue;
@@ -1950,27 +2347,35 @@ impl EmfPlayer<'_> {
 
 /// Combine an existing EMF clip mask with an incoming mask using Win32 `RGN_*` modes.
 fn combine_emf_clip_mask(
-    existing: Option<tiny_skia::Mask>,
+    existing: Option<Rc<tiny_skia::Mask>>,
     mut incoming: tiny_skia::Mask,
     mode: u32,
-) -> Option<tiny_skia::Mask> {
+) -> Option<Rc<tiny_skia::Mask>> {
     match mode {
         // RGN_COPY
-        5 => Some(incoming),
+        5 => Some(Rc::new(incoming)),
         // RGN_AND
         1 => match existing {
             Some(mut current) => {
-                for (dst, src) in current.data_mut().iter_mut().zip(incoming.data()) {
+                for (dst, src) in Rc::make_mut(&mut current)
+                    .data_mut()
+                    .iter_mut()
+                    .zip(incoming.data())
+                {
                     *dst = ((u16::from(*dst) * u16::from(*src) + 127) / 255) as u8;
                 }
                 Some(current)
             }
-            None => Some(incoming),
+            None => Some(Rc::new(incoming)),
         },
         // RGN_OR
         2 => match existing {
             Some(mut current) => {
-                for (dst, src) in current.data_mut().iter_mut().zip(incoming.data()) {
+                for (dst, src) in Rc::make_mut(&mut current)
+                    .data_mut()
+                    .iter_mut()
+                    .zip(incoming.data())
+                {
                     let a = u16::from(*dst);
                     let b = u16::from(*src);
                     *dst = (a + b - (a * b + 127) / 255).min(255) as u8;
@@ -1982,7 +2387,11 @@ fn combine_emf_clip_mask(
         // RGN_XOR
         3 => match existing {
             Some(mut current) => {
-                for (dst, src) in current.data_mut().iter_mut().zip(incoming.data()) {
+                for (dst, src) in Rc::make_mut(&mut current)
+                    .data_mut()
+                    .iter_mut()
+                    .zip(incoming.data())
+                {
                     *dst = dst.abs_diff(*src);
                 }
                 Some(current)
@@ -1991,13 +2400,17 @@ fn combine_emf_clip_mask(
                 for byte in incoming.data_mut() {
                     *byte = 255 - *byte;
                 }
-                Some(incoming)
+                Some(Rc::new(incoming))
             }
         },
         // RGN_DIFF
         4 => match existing {
             Some(mut current) => {
-                for (dst, src) in current.data_mut().iter_mut().zip(incoming.data()) {
+                for (dst, src) in Rc::make_mut(&mut current)
+                    .data_mut()
+                    .iter_mut()
+                    .zip(incoming.data())
+                {
                     *dst = ((u16::from(*dst) * u16::from(255 - *src) + 127) / 255) as u8;
                 }
                 Some(current)
@@ -2006,7 +2419,7 @@ fn combine_emf_clip_mask(
                 for byte in incoming.data_mut() {
                     *byte = 255 - *byte;
                 }
-                Some(incoming)
+                Some(Rc::new(incoming))
             }
         },
         _ => existing,
@@ -2844,6 +3257,7 @@ pub(crate) mod tests {
             scale: (1.0, 1.0),
             dpi: (100.0, 200.0),
             faces: Vec::new(),
+            copy_clip_cache: None,
             drew: false,
         }
     }
@@ -3977,5 +4391,83 @@ pub(crate) mod tests {
         assert_eq!(&decoded.data[..6], &[255, 0, 0, 0, 255, 0]);
         // Truncated/invalid TIFF bytes must safely return None without panicking.
         assert!(decode_image(b"II*\0\x08\0\0\0", "image/tiff").is_none());
+    }
+
+    #[test]
+    fn fx_unfilter_png_rows_match_reference() {
+        let mut seed = 0x2468_ace1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for channels in 1..=4usize {
+            for pixels in [1usize, 2, 5, 17, 64] {
+                let len = channels * pixels;
+                let raw: Vec<u8> = (0..len).map(|_| next()).collect();
+                let previous: Vec<u8> = (0..len).map(|_| next()).collect();
+                for filter in 0..=4u8 {
+                    let mut expected = vec![0u8; len];
+                    for i in 0..len {
+                        let left = if i >= channels {
+                            expected[i - channels]
+                        } else {
+                            0
+                        };
+                        let up = previous[i];
+                        let upper_left = if i >= channels {
+                            previous[i - channels]
+                        } else {
+                            0
+                        };
+                        let predictor = match filter {
+                            0 => 0,
+                            1 => left,
+                            2 => up,
+                            3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                            _ => paeth_predictor(
+                                i32::from(left),
+                                i32::from(up),
+                                i32::from(upper_left),
+                            ),
+                        };
+                        expected[i] = raw[i].wrapping_add(predictor);
+                    }
+                    let mut actual = vec![0u8; len];
+                    unfilter_png_row(&raw, &previous, &mut actual, channels, filter)
+                        .expect("known filter");
+                    assert_eq!(
+                        actual, expected,
+                        "channels={channels} pixels={pixels} filter={filter}"
+                    );
+                    let zero_prev = vec![0u8; len];
+                    unfilter_png_row(&raw, &zero_prev, &mut actual, channels, filter)
+                        .expect("known filter");
+                    let mut row = vec![0u8; len];
+                    for y in 0..pixels {
+                        for c in 0..channels {
+                            let i = y * channels + c;
+                            let left = if y > 0 { row[i - channels] } else { 0 };
+                            let up = 0u8;
+                            let upper_left = if y > 0 { zero_prev[i - channels] } else { 0 };
+                            let predictor = match filter {
+                                0 => 0,
+                                1 => left,
+                                2 => up,
+                                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                                _ => paeth_predictor(
+                                    i32::from(left),
+                                    i32::from(up),
+                                    i32::from(upper_left),
+                                ),
+                            };
+                            row[i] = raw[i].wrapping_add(predictor);
+                        }
+                    }
+                    assert_eq!(actual, row);
+                }
+                let mut actual = vec![0u8; len];
+                assert!(unfilter_png_row(&raw, &previous, &mut actual, channels, 5).is_none());
+            }
+        }
     }
 }
