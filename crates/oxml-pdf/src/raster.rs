@@ -1791,6 +1791,44 @@ fn tent_weights(src: usize, dst: usize) -> Vec<Vec<(u32, f32)>> {
     out
 }
 
+/// Output rows processed together when the tent filter keeps its horizontal
+/// pass in cache.
+const TENT_BAND_ROWS: usize = 48;
+
+/// Copy an opaque cached image onto the page, clipped to the page bounds.
+///
+/// Drawing the same pixels through `draw_pixmap` at the same integer offset
+/// composites each opaque premultiplied source pixel over the destination,
+/// which replaces the destination byte for byte; copying the rows directly
+/// skips the generic shader pipeline for a common full-page background.
+fn copy_opaque_pixmap(dst: &mut Pixmap, left: i32, top: i32, src: &Pixmap) {
+    let sw = i64::from(src.width());
+    let sh = i64::from(src.height());
+    let dw = i64::from(dst.width());
+    let dh = i64::from(dst.height());
+    let x0 = i64::from(left).max(0);
+    let y0 = i64::from(top).max(0);
+    let x1 = (i64::from(left) + sw).min(dw);
+    let y1 = (i64::from(top) + sh).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let src_width = src.width() as usize;
+    let dst_width = dst.width() as usize;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let row_bytes = (x1 - x0) as usize * 4;
+    for y in y0..y1 {
+        let sy = (y - i64::from(top)) as usize;
+        let sx = (x0 - i64::from(left)) as usize;
+        let dx = x0 as usize;
+        let src_offset = (sy * src_width + sx) * 4;
+        let dst_offset = (y as usize * dst_width + dx) * 4;
+        dst_data[dst_offset..dst_offset + row_bytes]
+            .copy_from_slice(&src_data[src_offset..src_offset + row_bytes]);
+    }
+}
+
 /// Resamples a premultiplied RGBA pixmap with a separable tent filter.
 fn scale_pixmap_tent(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
     let sw = src.width() as usize;
@@ -1800,37 +1838,74 @@ fn scale_pixmap_tent(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
     let source = src.data();
     let x_weights = tent_weights(sw, dw);
     let y_weights = tent_weights(sh, dh);
-    let mut horizontal = vec![0.0f32; dw * sh * 4];
-    for (x, taps) in x_weights.iter().enumerate() {
-        for y in 0..sh {
-            let mut acc = [0.0f32; 4];
-            for &(sx, weight) in taps {
-                let base = (y * sw + sx as usize) * 4;
-                for channel in 0..4 {
-                    acc[channel] += f32::from(source[base + channel]) * weight;
-                }
-            }
-            let out = (y * dw + x) * 4;
-            horizontal[out..out + 4].copy_from_slice(&acc);
-        }
-    }
     let mut pixmap = Pixmap::new(dst_w, dst_h)?;
     let target = pixmap.data_mut();
-    for (y, taps) in y_weights.iter().enumerate() {
-        for x in 0..dw {
-            let mut acc = [0.0f32; 4];
+    // Resample output rows in bands: each band keeps only the horizontal
+    // rows its vertical taps read, so the float intermediate stays cache
+    // resident instead of covering every source row at once. Every output
+    // pixel performs the same operations in the same order as a full pass.
+    let mut horizontal: Vec<f32> = Vec::new();
+    let mut final_row = vec![0.0f32; dw * 4];
+    for band_start in (0..dh).step_by(TENT_BAND_ROWS) {
+        let band_end = (band_start + TENT_BAND_ROWS).min(dh);
+        let mut sy_min = usize::MAX;
+        let mut sy_max = 0usize;
+        for taps in &y_weights[band_start..band_end] {
+            for &(sy, _) in taps {
+                let sy = sy as usize;
+                sy_min = sy_min.min(sy);
+                sy_max = sy_max.max(sy);
+            }
+        }
+        if sy_min > sy_max {
+            continue;
+        }
+        let band_rows = sy_max - sy_min + 1;
+        horizontal.resize(band_rows * dw * 4, 0.0);
+        for sy in sy_min..=sy_max {
+            let src_row = &source[sy * sw * 4..(sy + 1) * sw * 4];
+            let row_offset = (sy - sy_min) * dw * 4;
+            let dst_row = &mut horizontal[row_offset..row_offset + dw * 4];
+            for (x, taps) in x_weights.iter().enumerate() {
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut a = 0.0f32;
+                for &(sx, weight) in taps {
+                    let base = sx as usize * 4;
+                    r += f32::from(src_row[base]) * weight;
+                    g += f32::from(src_row[base + 1]) * weight;
+                    b += f32::from(src_row[base + 2]) * weight;
+                    a += f32::from(src_row[base + 3]) * weight;
+                }
+                let out = x * 4;
+                dst_row[out] = r;
+                dst_row[out + 1] = g;
+                dst_row[out + 2] = b;
+                dst_row[out + 3] = a;
+            }
+        }
+        for (row, taps) in y_weights[band_start..band_end].iter().enumerate() {
+            let y = band_start + row;
+            final_row.fill(0.0);
             for &(sy, weight) in taps {
-                let base = (sy as usize * dw + x) * 4;
-                for channel in 0..4 {
-                    acc[channel] += horizontal[base + channel] * weight;
+                let row_offset = (sy as usize - sy_min) * dw * 4;
+                let src_row = &horizontal[row_offset..row_offset + dw * 4];
+                for i in 0..dw * 4 {
+                    final_row[i] += src_row[i] * weight;
                 }
             }
-            let alpha = acc[3].clamp(0.0, 255.0).round() as u8;
-            let out = (y * dw + x) * 4;
-            for channel in 0..3 {
-                target[out + channel] = (acc[channel].clamp(0.0, 255.0).round() as u8).min(alpha);
+            let out_row = &mut target[y * dw * 4..(y + 1) * dw * 4];
+            for x in 0..dw {
+                let base = x * 4;
+                let alpha = final_row[base + 3].clamp(0.0, 255.0).round() as u8;
+                out_row[base] = (final_row[base].clamp(0.0, 255.0).round() as u8).min(alpha);
+                out_row[base + 1] =
+                    (final_row[base + 1].clamp(0.0, 255.0).round() as u8).min(alpha);
+                out_row[base + 2] =
+                    (final_row[base + 2].clamp(0.0, 255.0).round() as u8).min(alpha);
+                out_row[base + 3] = alpha;
             }
-            target[out + 3] = alpha;
         }
     }
     Some(pixmap)
@@ -1859,7 +1934,7 @@ fn render_image<'a>(
         });
     if let Some(cache) = cache.as_deref_mut()
         && let Some((left, top, target_w, target_h)) = snapped_target
-        && let Some(scaled) = cache.get(
+        && let Some((scaled, opaque)) = cache.get(
             data,
             content_type,
             route,
@@ -1869,14 +1944,18 @@ fn render_image<'a>(
             target_h,
         )
     {
-        pixmap.draw_pixmap(
-            left,
-            top,
-            (*scaled).as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            mask,
-        );
+        if opaque && mask.is_none() {
+            copy_opaque_pixmap(pixmap, left, top, &scaled);
+        } else {
+            pixmap.draw_pixmap(
+                left,
+                top,
+                (*scaled).as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                mask,
+            );
+        }
         return;
     }
     let Some(img_pixmap) = images.image(data, content_type) else {
@@ -1901,6 +1980,7 @@ fn render_image<'a>(
         }
         if let Some(scaled) = scale_pixmap_tent(img_pixmap.as_ref(), target_w, target_h) {
             let scaled = Arc::new(scaled);
+            let opaque = scaled.data().chunks_exact(4).all(|px| px[3] == 255);
             if let Some(cache) = cache {
                 cache.insert(
                     data,
@@ -1910,17 +1990,22 @@ fn render_image<'a>(
                     height,
                     target_w,
                     target_h,
+                    opaque,
                     Arc::clone(&scaled),
                 );
             }
-            pixmap.draw_pixmap(
-                left,
-                top,
-                (*scaled).as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                mask,
-            );
+            if opaque && mask.is_none() {
+                copy_opaque_pixmap(pixmap, left, top, &scaled);
+            } else {
+                pixmap.draw_pixmap(
+                    left,
+                    top,
+                    (*scaled).as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    mask,
+                );
+            }
             return;
         }
     }
@@ -2039,6 +2124,7 @@ struct CachedScaledImage {
     target_width: u32,
     target_height: u32,
     pixels: Arc<Pixmap>,
+    opaque: bool,
 }
 
 impl RasterImageCache {
@@ -2062,7 +2148,7 @@ impl RasterImageCache {
         nominal_height: f32,
         target_width: u32,
         target_height: u32,
-    ) -> Option<Arc<Pixmap>> {
+    ) -> Option<(Arc<Pixmap>, bool)> {
         let index = self.entries.iter().position(|entry| {
             entry.route == route
                 && entry.content_type.as_str() == content_type
@@ -2080,11 +2166,12 @@ impl RasterImageCache {
             return None;
         }
         let pixels = Arc::clone(&self.entries[index].pixels);
+        let opaque = self.entries[index].opaque;
         if index + 1 != self.entries.len() {
             let entry = self.entries.remove(index);
             self.entries.push(entry);
         }
-        Some(pixels)
+        Some((pixels, opaque))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2097,6 +2184,7 @@ impl RasterImageCache {
         source_height: u32,
         target_width: u32,
         target_height: u32,
+        opaque: bool,
         pixels: Arc<Pixmap>,
     ) {
         let area = u64::from(target_width) * u64::from(target_height);
@@ -2131,6 +2219,7 @@ impl RasterImageCache {
             target_width,
             target_height,
             pixels,
+            opaque,
         });
     }
 }
@@ -4321,6 +4410,183 @@ mod tests {
                 .expect("cached rgb renders")
         });
         assert_eq!(counts.preparations, 1);
+    }
+
+    fn fx301_reference_tent(src: &tiny_skia::Pixmap, dst_w: u32, dst_h: u32) -> tiny_skia::Pixmap {
+        let sw = src.width() as usize;
+        let sh = src.height() as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let source = src.data();
+        let x_weights = super::tent_weights(sw, dw);
+        let y_weights = super::tent_weights(sh, dh);
+        let mut horizontal = vec![0.0f32; dw * sh * 4];
+        for (x, taps) in x_weights.iter().enumerate() {
+            for y in 0..sh {
+                let mut acc = [0.0f32; 4];
+                for &(sx, weight) in taps {
+                    let base = (y * sw + sx as usize) * 4;
+                    for channel in 0..4 {
+                        acc[channel] += f32::from(source[base + channel]) * weight;
+                    }
+                }
+                let out = (y * dw + x) * 4;
+                horizontal[out..out + 4].copy_from_slice(&acc);
+            }
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(dst_w, dst_h).expect("reference pixmap");
+        let target = pixmap.data_mut();
+        for (y, taps) in y_weights.iter().enumerate() {
+            for x in 0..dw {
+                let mut acc = [0.0f32; 4];
+                for &(sy, weight) in taps {
+                    let base = (sy as usize * dw + x) * 4;
+                    for channel in 0..4 {
+                        acc[channel] += horizontal[base + channel] * weight;
+                    }
+                }
+                let alpha = acc[3].clamp(0.0, 255.0).round() as u8;
+                let out = (y * dw + x) * 4;
+                for channel in 0..3 {
+                    target[out + channel] =
+                        (acc[channel].clamp(0.0, 255.0).round() as u8).min(alpha);
+                }
+                target[out + 3] = alpha;
+            }
+        }
+        pixmap
+    }
+
+    #[test]
+    fn fx301_banded_tent_resample_matches_full_pass() {
+        for (sw, sh, dw, dh) in [
+            (37, 23, 15, 9),
+            (13, 11, 40, 31),
+            (64, 64, 32, 32),
+            (5, 5, 4, 4),
+            (61, 55, 53, 130),
+            (17, 97, 49, 97),
+            (90, 130, 45, 70),
+        ] {
+            let mut source = tiny_skia::Pixmap::new(sw, sh).expect("source pixmap");
+            for (index, px) in source.data_mut().chunks_exact_mut(4).enumerate() {
+                let mut value = (index as u32).wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
+                value ^= value >> 15;
+                value = value.wrapping_mul(0x85eb_ca6b);
+                value ^= value >> 13;
+                let alpha = (value & 0xff) as u8;
+                let channel = |shift: u32| (((value >> shift) & 0xff) as u8).min(alpha);
+                px[0] = channel(8);
+                px[1] = channel(16);
+                px[2] = channel(24);
+                px[3] = alpha;
+            }
+            let scaled = super::scale_pixmap_tent(&source, dw, dh).expect("scaled pixmap");
+            let reference = fx301_reference_tent(&source, dw, dh);
+            assert_eq!(
+                scaled.data(),
+                reference.data(),
+                "source {sw}x{sh} target {dw}x{dh}"
+            );
+        }
+    }
+
+    #[test]
+    fn fx301_copy_opaque_pixmap_matches_draw_pixmap() {
+        let mut src = tiny_skia::Pixmap::new(20, 14).expect("source pixmap");
+        for (index, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            px[0] = (index * 7 % 251) as u8;
+            px[1] = (index * 13 % 253) as u8;
+            px[2] = (index * 29 % 255) as u8;
+            px[3] = 255;
+        }
+        let base: Vec<u8> = (0..40 * 30 * 4)
+            .map(|index| ((index * 53 + 17) % 256) as u8)
+            .collect();
+        let base_pixmap = || {
+            let mut pixmap = tiny_skia::Pixmap::new(40, 30).expect("destination pixmap");
+            pixmap.data_mut().copy_from_slice(&base);
+            pixmap
+        };
+        for (left, top) in [
+            (0, 0),
+            (-5, -3),
+            (10, 7),
+            (30, 20),
+            (-25, -20),
+            (40, 0),
+            (0, 30),
+            (39, 29),
+            (-20, 25),
+        ] {
+            let mut copied = base_pixmap();
+            super::copy_opaque_pixmap(&mut copied, left, top, &src);
+            let mut drawn = base_pixmap();
+            drawn.draw_pixmap(
+                left,
+                top,
+                src.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+            assert_eq!(copied.data(), drawn.data(), "offset {left},{top}");
+        }
+    }
+
+    #[test]
+    fn fx301_cached_opaque_render_matches_uncached() {
+        use crate::tests::fx305_opaque_png;
+        let opaque: std::sync::Arc<[u8]> = fx305_opaque_png(37, 23, 7).into();
+        let layout = LayoutResult::new(
+            vec![
+                fx301_page(vec![fx301_image(2.0, &opaque, "image/png")]),
+                fx301_page(vec![
+                    fx301_image(2.0, &opaque, "image/png"),
+                    PositionedElement::Group(GroupElement {
+                        transform: Transform::IDENTITY,
+                        clip: Some(Path::rect(oxml_layout::Rect {
+                            x: 4.0,
+                            y: 12.0,
+                            width: 10.0,
+                            height: 6.0,
+                        })),
+                        opacity: 1.0,
+                        effects: vec![],
+                        children: vec![fx301_image(2.0, &opaque, "image/png")],
+                    }),
+                ]),
+                fx301_page(vec![PositionedElement::Image {
+                    rect: oxml_layout::Rect {
+                        x: -5.0,
+                        y: -3.0,
+                        width: 16.0,
+                        height: 12.0,
+                    },
+                    data: std::sync::Arc::clone(&opaque),
+                    content_type: "image/png".to_owned(),
+                    media_id: MediaId::from_bytes(&opaque),
+                }]),
+            ],
+            vec![],
+            None,
+            vec![],
+        );
+        let mut cache = super::RasterImageCache::new();
+        let (cached, counts) = fx301_counted(true, false, || {
+            (0..3)
+                .map(|page_index| {
+                    super::render_page_to_rgb_with_cache(&layout, page_index, 72.0, &mut cache)
+                        .expect("cached rgb renders")
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(counts.preparations, 1);
+        for (page_index, cached_page) in cached.iter().enumerate() {
+            let expected =
+                super::render_page_to_rgb(&layout, page_index, 72.0).expect("uncached rgb renders");
+            assert_eq!(*cached_page, expected, "page {page_index}");
+        }
     }
 
     #[test]

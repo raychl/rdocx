@@ -1117,6 +1117,31 @@ mod tests {
         png
     }
 
+    /// An opaque RGBA PNG whose pixels depend on `seed`, so two images differ.
+    pub(crate) fn fx305_opaque_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0);
+            for x in 0..width {
+                let base = seed.wrapping_add((x * 37 + y * 11) as u8);
+                raw.extend_from_slice(&[base, base.wrapping_mul(3), 255 - base, 255]);
+            }
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fx305_png_chunk(&mut png, b"IHDR", &ihdr);
+        fx305_png_chunk(
+            &mut png,
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+        );
+        fx305_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
     /// A sniffed PNG whose compressed data cannot be decoded.
     pub(crate) fn fx305_broken_png() -> Vec<u8> {
         let mut ihdr = Vec::new();
