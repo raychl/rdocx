@@ -63,7 +63,9 @@ pub use image::{ImageDrawClass, classify_image_draw, raster_image_visibility};
 pub use wmf::metafile_font_families;
 
 pub use conformance::{PdfConformance, PdfError, PdfOptions};
-pub use raster::{RasterError, RasterFormat, RasterOptions, RasterOutput, RgbPage};
+pub use raster::{
+    RasterError, RasterFormat, RasterImageCache, RasterOptions, RasterOutput, RgbPage,
+};
 
 /// Render a laid-out document to PDF bytes.
 ///
@@ -143,6 +145,21 @@ pub fn render_page_to_png(layout: &LayoutResult, page_index: usize, dpi: f64) ->
 /// page and DPI; skips the PNG encoder and decoder.
 pub fn render_page_to_rgb(layout: &LayoutResult, page_index: usize, dpi: f64) -> Option<RgbPage> {
     raster::render_page_to_rgb(layout, page_index, dpi)
+}
+
+/// Render a single page to packed RGB888 pixels, reusing resampled images
+/// retained in `images` across calls.
+///
+/// The result is byte-for-byte identical to [`render_page_to_rgb`]. Pass the
+/// same cache for consecutive pages so an image painted on many pages at the
+/// same device size is decoded and tent-resampled once.
+pub fn render_page_to_rgb_with_cache(
+    layout: &LayoutResult,
+    page_index: usize,
+    dpi: f64,
+    images: &mut RasterImageCache,
+) -> Option<RgbPage> {
+    raster::render_page_to_rgb_with_cache(layout, page_index, dpi, images)
 }
 
 /// Render all pages to PNG bytes.

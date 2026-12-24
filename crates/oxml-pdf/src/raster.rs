@@ -127,10 +127,35 @@ pub struct RgbPage {
 /// Same geometry and antialiasing as [`render_page_to_png`], skipping the PNG
 /// encoder, the PNG decoder and the intermediate byte array.
 pub fn render_page_to_rgb(layout: &LayoutResult, page_index: usize, dpi: f64) -> Option<RgbPage> {
+    render_page_to_rgb_inner(layout, page_index, dpi, None)
+}
+
+/// Render a single page to packed RGB888 pixels, reusing resampled images
+/// retained in `images` across calls.
+///
+/// The result is byte-for-byte identical to [`render_page_to_rgb`]. Pass the
+/// same cache for consecutive pages so an image painted on many pages at the
+/// same device size, such as a slide master background, is decoded and
+/// tent-resampled once.
+pub fn render_page_to_rgb_with_cache(
+    layout: &LayoutResult,
+    page_index: usize,
+    dpi: f64,
+    images: &mut RasterImageCache,
+) -> Option<RgbPage> {
+    render_page_to_rgb_inner(layout, page_index, dpi, Some(images))
+}
+
+fn render_page_to_rgb_inner(
+    layout: &LayoutResult,
+    page_index: usize,
+    dpi: f64,
+    cache: Option<&mut RasterImageCache>,
+) -> Option<RgbPage> {
     let page = layout.pages.get(page_index)?;
     let mut images = RasterImageMemo::new(&layout.fonts);
     let pixmap =
-        render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images)?;
+        render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images, cache)?;
     let width = pixmap.width();
     let height = pixmap.height();
     // Decode-side semantics of `render_page_to_png`: tiny-skia's `encode_png`
@@ -166,7 +191,7 @@ pub fn render_page_to_png(layout: &LayoutResult, page_index: usize, dpi: f64) ->
     let page = layout.pages.get(page_index)?;
     let mut images = RasterImageMemo::new(&layout.fonts);
     let pixmap =
-        render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images)?;
+        render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, &mut images, None)?;
     pixmap.encode_png().ok()
 }
 
@@ -222,7 +247,8 @@ fn legacy_png_job<'a>(
     #[cfg(test)]
     let job = crate::fx305_job("legacy", page_index);
     let page = layout.pages.get(page_index)?;
-    let pixmap = render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, images);
+    let pixmap =
+        render_page_to_pixmap_with_background(page, &layout.fonts, dpi, false, images, None);
     #[cfg(test)]
     if let Some(pixmap) = &pixmap {
         job.workspace(pixmap.data().len());
@@ -500,8 +526,15 @@ fn render_selected_pixmap<'a>(
         .pages
         .get(page_index)
         .ok_or(RasterError::InvalidDimensions)?;
-    render_page_to_pixmap_with_background(page, &layout.fonts, dpi, transparent_background, images)
-        .ok_or(RasterError::InvalidDimensions)
+    render_page_to_pixmap_with_background(
+        page,
+        &layout.fonts,
+        dpi,
+        transparent_background,
+        images,
+        None,
+    )
+    .ok_or(RasterError::InvalidDimensions)
 }
 
 fn encode_jpeg(pixmap: &Pixmap, quality: u8) -> Result<Vec<u8>, RasterError> {
@@ -558,7 +591,14 @@ fn render_page_to_pixmap(
     fonts: &[oxml_layout::FontData],
     dpi: f64,
 ) -> Option<Pixmap> {
-    render_page_to_pixmap_with_background(page, fonts, dpi, false, &mut RasterImageMemo::new(fonts))
+    render_page_to_pixmap_with_background(
+        page,
+        fonts,
+        dpi,
+        false,
+        &mut RasterImageMemo::new(fonts),
+        None,
+    )
 }
 
 fn render_page_to_pixmap_with_background<'a>(
@@ -567,6 +607,7 @@ fn render_page_to_pixmap_with_background<'a>(
     dpi: f64,
     transparent_background: bool,
     images: &mut RasterImageMemo<'a>,
+    cache: Option<&mut RasterImageCache>,
 ) -> Option<Pixmap> {
     let scale = dpi / 72.0; // points to pixels
     let width = (page.width * scale).ceil() as u32;
@@ -589,7 +630,16 @@ fn render_page_to_pixmap_with_background<'a>(
         });
         render_path(&mut pixmap, &path, Some(background), None, transform, None);
     }
-    render_elements(&mut pixmap, fonts, &page.elements, transform, None, images);
+    let mut cache = cache;
+    render_elements(
+        &mut pixmap,
+        fonts,
+        &page.elements,
+        transform,
+        None,
+        images,
+        &mut cache,
+    );
 
     Some(pixmap)
 }
@@ -601,6 +651,7 @@ fn render_elements<'a>(
     transform: Transform,
     mask: Option<&Mask>,
     images: &mut RasterImageMemo<'a>,
+    cache: &mut Option<&mut RasterImageCache>,
 ) {
     for element in elements {
         match element {
@@ -667,7 +718,16 @@ fn render_elements<'a>(
                 ..
             } => {
                 if !data.is_empty() {
-                    render_image(pixmap, rect, data, content_type, transform, mask, images);
+                    render_image(
+                        pixmap,
+                        rect,
+                        data,
+                        content_type,
+                        transform,
+                        mask,
+                        images,
+                        cache.as_deref_mut(),
+                    );
                 }
             }
             PositionedElement::LinkAnnotation { .. } => {}
@@ -731,6 +791,7 @@ fn render_elements<'a>(
                         child_transform,
                         child_mask_ref,
                         images,
+                        cache,
                     );
                 } else if let Some(mut layer) = Pixmap::new(pixmap.width(), pixmap.height()) {
                     // The Gaussian silhouette and its foreground form one clipped layer.
@@ -750,6 +811,7 @@ fn render_elements<'a>(
                         child_transform,
                         foreground_mask,
                         images,
+                        cache,
                     );
                     if group.effects.is_empty() {
                         pixmap.draw_pixmap(
@@ -801,7 +863,7 @@ fn render_elements<'a>(
                 }
             }
             PositionedElement::MarkedContent { children, .. } => {
-                render_elements(pixmap, fonts, children, transform, mask, images);
+                render_elements(pixmap, fonts, children, transform, mask, images, cache);
             }
             _ => {}
         }
@@ -1766,8 +1828,7 @@ fn scale_pixmap_tent(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
             let alpha = acc[3].clamp(0.0, 255.0).round() as u8;
             let out = (y * dw + x) * 4;
             for channel in 0..3 {
-                target[out + channel] =
-                    (acc[channel].clamp(0.0, 255.0).round() as u8).min(alpha);
+                target[out + channel] = (acc[channel].clamp(0.0, 255.0).round() as u8).min(alpha);
             }
             target[out + 3] = alpha;
         }
@@ -1776,6 +1837,7 @@ fn scale_pixmap_tent(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
 }
 
 /// Render an image onto the pixmap.
+#[allow(clippy::too_many_arguments)]
 fn render_image<'a>(
     pixmap: &mut Pixmap,
     rect: &oxml_layout::Rect,
@@ -1784,23 +1846,46 @@ fn render_image<'a>(
     transform: Transform,
     mask: Option<&Mask>,
     images: &mut RasterImageMemo<'a>,
+    mut cache: Option<&mut RasterImageCache>,
 ) {
-    let Some(img_pixmap) = images.image(data, content_type) else {
-        return;
-    };
-    let (width, height) = (img_pixmap.width(), img_pixmap.height());
+    let route = crate::image::image_decode_route(data, content_type);
     let nominal_width = rect.width as f32 * transform.sx;
     let nominal_height = rect.height as f32 * transform.sy;
-    let near_native = (nominal_width - width as f32).abs() <= 1.0
-        && (nominal_height - height as f32).abs() <= 1.0;
-    let snapped = (!near_native)
-        .then(|| snapped_image_rect(rect, transform))
-        .flatten()
-        .filter(|&(_, _, target_w, target_h)| {
+    let snapped_target =
+        snapped_image_rect(rect, transform).filter(|&(_, _, target_w, target_h)| {
             u64::from(target_w)
                 .checked_mul(u64::from(target_h))
                 .is_some_and(|area| area <= 16 * 1024 * 1024)
         });
+    if let Some(cache) = cache.as_deref_mut()
+        && let Some((left, top, target_w, target_h)) = snapped_target
+        && let Some(scaled) = cache.get(
+            data,
+            content_type,
+            route,
+            nominal_width,
+            nominal_height,
+            target_w,
+            target_h,
+        )
+    {
+        pixmap.draw_pixmap(
+            left,
+            top,
+            (*scaled).as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            mask,
+        );
+        return;
+    }
+    let Some(img_pixmap) = images.image(data, content_type) else {
+        return;
+    };
+    let (width, height) = (img_pixmap.width(), img_pixmap.height());
+    let near_native = (nominal_width - width as f32).abs() <= 1.0
+        && (nominal_height - height as f32).abs() <= 1.0;
+    let snapped = (!near_native).then_some(snapped_target).flatten();
 
     if let Some((left, top, target_w, target_h)) = snapped {
         if target_w == width && target_h == height {
@@ -1815,10 +1900,23 @@ fn render_image<'a>(
             return;
         }
         if let Some(scaled) = scale_pixmap_tent(img_pixmap.as_ref(), target_w, target_h) {
+            let scaled = Arc::new(scaled);
+            if let Some(cache) = cache {
+                cache.insert(
+                    data,
+                    content_type,
+                    route,
+                    width,
+                    height,
+                    target_w,
+                    target_h,
+                    Arc::clone(&scaled),
+                );
+            }
             pixmap.draw_pixmap(
                 left,
                 top,
-                scaled.as_ref(),
+                (*scaled).as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
                 mask,
@@ -1911,6 +2009,130 @@ fn prepare_image_pixmap(
 struct RasterImageMemo<'a> {
     recent: Option<RasterImageEntry<'a>>,
     fonts: &'a [oxml_layout::FontData],
+}
+
+/// Largest single snapped target retained by [`RasterImageCache`], in pixels.
+const MAX_CACHED_SCALED_PIXELS: u64 = 4 * 1024 * 1024;
+
+/// Total snapped target budget retained by [`RasterImageCache`], in pixels.
+const MAX_CACHED_SCALED_TOTAL_PIXELS: u64 = 8 * 1024 * 1024;
+
+/// Cross-page cache of tent-resampled image pixels for repeated raster calls.
+///
+/// Images painted on many pages at the same device size (a slide master
+/// background, a document watermark) otherwise repeat their source decode and
+/// separable tent resample on every page. Entries retain only the resampled
+/// RGBA pixels, keyed by source bytes, content type, decode route and target
+/// size; the most recently used entries are kept within a bounded budget.
+/// Pixels are identical to rendering without the cache.
+#[derive(Default)]
+pub struct RasterImageCache {
+    entries: Vec<CachedScaledImage>,
+}
+
+struct CachedScaledImage {
+    source: Arc<[u8]>,
+    content_type: String,
+    route: crate::image::ImageDecodeRoute,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    pixels: Arc<Pixmap>,
+}
+
+impl RasterImageCache {
+    /// Create an empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop every cached image.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &mut self,
+        source: &Arc<[u8]>,
+        content_type: &str,
+        route: crate::image::ImageDecodeRoute,
+        nominal_width: f32,
+        nominal_height: f32,
+        target_width: u32,
+        target_height: u32,
+    ) -> Option<Arc<Pixmap>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.route == route
+                && entry.content_type.as_str() == content_type
+                && entry.target_width == target_width
+                && entry.target_height == target_height
+                && (Arc::ptr_eq(&entry.source, source) || entry.source.as_ref() == source.as_ref())
+        })?;
+        // The uncached path paints near-native images with a bilinear pattern
+        // instead of a snapped resample, so those calls must not hit.
+        let source_width = self.entries[index].source_width;
+        let source_height = self.entries[index].source_height;
+        let near_native = (nominal_width - source_width as f32).abs() <= 1.0
+            && (nominal_height - source_height as f32).abs() <= 1.0;
+        if near_native {
+            return None;
+        }
+        let pixels = Arc::clone(&self.entries[index].pixels);
+        if index + 1 != self.entries.len() {
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+        }
+        Some(pixels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        source: &Arc<[u8]>,
+        content_type: &str,
+        route: crate::image::ImageDecodeRoute,
+        source_width: u32,
+        source_height: u32,
+        target_width: u32,
+        target_height: u32,
+        pixels: Arc<Pixmap>,
+    ) {
+        let area = u64::from(target_width) * u64::from(target_height);
+        if area == 0 || area > MAX_CACHED_SCALED_PIXELS {
+            return;
+        }
+        self.entries.retain(|entry| {
+            !(entry.route == route
+                && entry.content_type.as_str() == content_type
+                && entry.target_width == target_width
+                && entry.target_height == target_height
+                && (Arc::ptr_eq(&entry.source, source) || entry.source.as_ref() == source.as_ref()))
+        });
+        let mut total: u64 = self
+            .entries
+            .iter()
+            .map(|entry| u64::from(entry.target_width) * u64::from(entry.target_height))
+            .sum();
+        while let Some(first) = self.entries.first() {
+            if total + area <= MAX_CACHED_SCALED_TOTAL_PIXELS {
+                break;
+            }
+            total -= u64::from(first.target_width) * u64::from(first.target_height);
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedScaledImage {
+            source: Arc::clone(source),
+            content_type: content_type.to_owned(),
+            route,
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+            pixels,
+        });
+    }
 }
 
 struct RasterImageEntry<'a> {
@@ -3803,6 +4025,7 @@ mod tests {
             72.0,
             true,
             &mut super::RasterImageMemo::new(&[]),
+            None,
         )
         .unwrap();
         // x18 is outside the child, inside its shadow and mask.
@@ -4054,6 +4277,50 @@ mod tests {
             "single-page and selected-page PNG bytes"
         );
         assert_eq!(counts.preparations, 1 + 3);
+    }
+
+    #[test]
+    fn fx301_cached_rgb_render_matches_uncached_and_reuses_scaled_images() {
+        use crate::tests::fx305_rgba_png;
+        let a: std::sync::Arc<[u8]> = fx305_rgba_png(5, 3, 17).into();
+        let page = || {
+            fx301_page(vec![
+                fx301_image(2.0, &a, "image/png"),
+                fx301_image(30.0, &a, "image/png"),
+            ])
+        };
+        let layout = LayoutResult::new(vec![page(), page(), page()], vec![], None, vec![]);
+        let mut cache = super::RasterImageCache::new();
+        let (cached, counts) = fx301_counted(true, false, || {
+            (0..3)
+                .map(|page_index| {
+                    super::render_page_to_rgb_with_cache(&layout, page_index, 72.0, &mut cache)
+                        .expect("cached rgb renders")
+                })
+                .collect::<Vec<_>>()
+        });
+        // One source decode serves the first paint, the second paint on the
+        // same page, and every later page at the same target size.
+        assert_eq!(counts.preparations, 1);
+        for (page_index, cached_page) in cached.iter().enumerate() {
+            let expected =
+                super::render_page_to_rgb(&layout, page_index, 72.0).expect("uncached rgb renders");
+            assert_eq!(*cached_page, expected, "page {page_index}");
+        }
+        // A different DPI takes a new target size and matches the uncached path.
+        let higher = super::render_page_to_rgb_with_cache(&layout, 0, 144.0, &mut cache)
+            .expect("cached rgb renders");
+        assert_eq!(
+            higher,
+            super::render_page_to_rgb(&layout, 0, 144.0).expect("uncached rgb renders")
+        );
+        // Clearing drops retained pixels so the image is prepared again.
+        cache.clear();
+        let (_, counts) = fx301_counted(true, false, || {
+            super::render_page_to_rgb_with_cache(&layout, 1, 72.0, &mut cache)
+                .expect("cached rgb renders")
+        });
+        assert_eq!(counts.preparations, 1);
     }
 
     #[test]
