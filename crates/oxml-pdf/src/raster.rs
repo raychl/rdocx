@@ -3144,7 +3144,8 @@ unsafe fn blend_row_masked_neon(
         let blended = vaddq_f32(vmulq_f32(target_scaled, inverse), source_scaled);
         let clamped = vminq_f32(vmaxq_f32(blended, zero), one);
         let rounded = vcvtnq_s32_f32(vmulq_f32(clamped, scale));
-        let narrowed = vmovn_u16(vreinterpret_u16_s16(vmovn_s32(rounded)));
+        let narrowed16 = vreinterpret_u16_s16(vmovn_s32(rounded));
+        let narrowed = vmovn_u16(vcombine_u16(narrowed16, narrowed16));
         let output = vget_lane_u32::<0>(vreinterpret_u32_u8(narrowed));
         std::ptr::write_unaligned(dst.add(offset) as *mut u32, output);
     }
@@ -3256,7 +3257,8 @@ unsafe fn blend_row_neon(src: *const u8, dst: *mut u8, columns: usize, opacity: 
         );
         let clamped = vminq_f32(vmaxq_f32(blended, zero), one);
         let rounded = vcvtnq_s32_f32(vmulq_f32(clamped, scale));
-        let narrowed = vmovn_u16(vreinterpret_u16_s16(vmovn_s32(rounded)));
+        let narrowed16 = vreinterpret_u16_s16(vmovn_s32(rounded));
+        let narrowed = vmovn_u16(vcombine_u16(narrowed16, narrowed16));
         let output = vget_lane_u32::<0>(vreinterpret_u32_u8(narrowed));
         std::ptr::write_unaligned(dst.add(offset) as *mut u32, output);
     }
